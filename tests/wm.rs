@@ -237,3 +237,10 @@ fn broken_config_shows_popup() {
     let s = Session::start_with(&dir);
     wait(|| popups(&s) == [(1280 - 320 - 8, 8, 320)]);
 }
+
+#[test]
+fn desktop_has_a_themed_background() {
+    let s = Session::start();
+    let img = s.conn.get_image(ImageFormat::Z_PIXMAP, s.root, 640, 300, 1, 1, !0).unwrap().reply().unwrap();
+    assert_eq!(img.data[..3], [58, 46, 36], "BGR of the dark desktop colour");
+}

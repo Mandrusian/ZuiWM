@@ -82,6 +82,10 @@ impl Wm {
         let palette = Palette::for_theme(config.theme);
         let (bus_tx, bus_rx) = bus::channel(check, atoms._ZUI_WAKE);
         let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false, panel: NONE, menu: None, tray: Vec::new(), tray_menu: None, bus: None, bus_tx, bus_rx, notes: Default::default(), popups: Vec::new(), timers: HashSet::new() };
+        let d = wm.palette.desktop;
+        let pixel = u32::from(d.0) << 16 | u32::from(d.1) << 8 | u32::from(d.2);
+        wm.conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().background_pixel(pixel))?;
+        wm.conn.clear_area(false, root, 0, 0, 0, 0)?;
         wm.panel = wm.create_popup(wm.panel_rect(), EventMask::BUTTON_PRESS)?;
         wm.conn.map_window(wm.panel)?;
         wm.grab_keys()?;

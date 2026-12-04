@@ -4,6 +4,10 @@ A light, modern, minimalist window manager for X11 (Xorg or XLibre). Zui is wate
 
 One program gives you window decorations, a panel with workspaces and a clock, an app menu, a system tray and notifications. No GTK, no Qt.
 
+## Memory
+
+Measured with `scripts/ram.sh` (PSS, release build) in a virtual X server, Xvfb, at 1280x720: ZuiWM 13 to 14 MB, X server 12 MB, 25 to 26 MB together. A real Xorg with graphics drivers will use more. Not yet measured on real hardware.
+
 ## Install
 
 Build needs Rust. Running needs an X server, `xinit` and `dbus-run-session`. Inter (or DejaVu Sans) and the Papirus icon theme are recommended.
