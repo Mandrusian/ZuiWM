@@ -2,6 +2,7 @@
 pub mod frame;
 mod input;
 pub mod props;
+pub mod randr;
 
 use crate::config::Config;
 use crate::model::{Model, Rect, WinId};
@@ -49,9 +50,7 @@ pub struct Wm {
 
 impl Wm {
     pub fn new(conn: RustConnection, screen: usize, config: Config) -> anyhow::Result<Wm> {
-        let s = &conn.setup().roots[screen];
-        let root = s.root;
-        let screen_rect = Rect { x: 0, y: 0, w: s.width_in_pixels.into(), h: s.height_in_pixels.into() };
+        let root = conn.setup().roots[screen].root;
         let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
         conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask))?
             .check()
@@ -59,7 +58,8 @@ impl Wm {
         let atoms = Atoms::new(&conn)?.reply().context("interning atoms")?;
         let check = conn.generate_id()?;
         conn.create_window(0, check, root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?;
-        let model = Model::new(config.workspaces, vec![screen_rect]);
+        randr::watch(&conn, root);
+        let model = Model::new(config.workspaces, randr::outputs(&conn, root));
         let gc = conn.generate_id()?;
         conn.create_gc(gc, root, &CreateGCAux::new().graphics_exposures(0))?;
         let font = text::find_font(&config.font).map_err(|e| eprintln!("zuiwm: {e}")).ok();
@@ -118,6 +118,10 @@ impl Wm {
             Event::KeyPress(e) => self.key_press(e),
             Event::KeyRelease(e) => self.key_release(e),
             Event::MappingNotify(_) => self.grab_keys(),
+            Event::RandrScreenChangeNotify(_) => {
+                self.model.set_outputs(randr::outputs(&self.conn, self.root));
+                self.apply()
+            }
             Event::ButtonRelease(_) => {
                 self.drag = None;
                 Ok(())

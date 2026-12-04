@@ -106,10 +106,7 @@ impl Model {
 
     pub fn set_fullscreen(&mut self, id: WinId, on: bool) {
         let Some(rect) = self.get(id).map(|c| c.rect) else { return };
-        let mut screen = self.work_area(rect);
-        if self.outputs.first().is_some_and(|o| o.x == screen.x && o.y == screen.y) {
-            screen = self.outputs[0];
-        }
+        let screen = self.screen_area(rect);
         if let Some(c) = self.get_mut(id) {
             if c.fullscreen == on {
                 return;
@@ -127,6 +124,28 @@ impl Model {
     pub fn minimize(&mut self, id: WinId) {
         if let Some(c) = self.get_mut(id) {
             c.minimized = true;
+        }
+    }
+
+    /// Applies a new monitor layout and brings every window back on screen.
+    pub fn set_outputs(&mut self, outputs: Vec<Rect>) {
+        if outputs.is_empty() {
+            return;
+        }
+        self.outputs = outputs;
+        for i in 0..self.clients.len() {
+            let c = &self.clients[i].1;
+            let (old, maximized, fullscreen, restore) = (c.rect, c.maximized, c.fullscreen, c.restore);
+            let restore = self.clamp(restore);
+            let rect = if fullscreen {
+                self.screen_area(old)
+            } else if maximized {
+                self.work_area(old)
+            } else {
+                self.clamp(old)
+            };
+            let c = &mut self.clients[i].1;
+            (c.rect, c.restore) = (rect, restore);
         }
     }
 
@@ -170,6 +189,13 @@ impl Model {
 
     fn shown(&self, c: &Client) -> bool {
         c.workspace == self.current && !c.minimized
+    }
+
+    /// The whole output under `r`, panel area included.
+    fn screen_area(&self, r: Rect) -> Rect {
+        let work = self.work_area(r);
+        let same = |o: &&Rect| o.x == work.x && o.y == work.y;
+        self.outputs.iter().find(same).copied().unwrap_or(work)
     }
 
     /// Usable area of the output holding the centre of `r`.
@@ -262,6 +288,28 @@ mod tests {
         for i in 1..=3 { m.add(i, r(), "a"); }
         let seen: Vec<_> = (0..3).map(|_| { m.cycle(); m.focused().unwrap() }).collect();
         assert_eq!(seen, vec![1, 2, 3]);
+    }
+    #[test]
+    fn unplug_moves_windows_onscreen() {
+        let right = Rect { x: 1280, y: 0, w: 1280, h: 720 };
+        let mut m = Model::new(4, vec![SCREEN, right]);
+        m.add(1, Rect { x: 1500, y: 50, w: 300, h: 200 }, "a");
+        m.add(2, Rect { x: 1500, y: 50, w: 300, h: 200 }, "b");
+        m.toggle_maximize(2);
+        m.set_outputs(vec![SCREEN]);
+        for id in [1, 2] {
+            let r = m.get(id).unwrap().rect;
+            assert!(r.x >= 0 && r.x as u32 + r.w <= 1280, "{r:?}");
+        }
+        m.toggle_maximize(2);
+        let r = m.get(2).unwrap().rect;
+        assert!(r.x as u32 + r.w <= 1280);
+    }
+    #[test]
+    fn empty_output_list_keeps_previous() {
+        let mut m = model();
+        m.set_outputs(vec![]);
+        assert_eq!(m.outputs(), [SCREEN]);
     }
     #[test]
     fn invalid_workspace_ignored() {
