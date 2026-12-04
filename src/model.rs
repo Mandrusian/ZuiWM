@@ -1,0 +1,237 @@
+//! Window bookkeeping, free of X so it can be tested alone.
+pub type WinId = u32;
+pub const PANEL_H: u32 = 40;
+const TITLE_MAX: usize = 256;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    /// Frame rectangle, title bar included.
+    pub rect: Rect,
+    pub title: String,
+    pub workspace: u8,
+    pub maximized: bool,
+    pub minimized: bool,
+    restore: Rect,
+}
+
+#[derive(Debug)]
+pub struct Model {
+    workspaces: u8,
+    current: u8,
+    /// The first output is the primary one and holds the panel.
+    outputs: Vec<Rect>,
+    clients: Vec<(WinId, Client)>,
+    /// Most recently focused last.
+    history: Vec<WinId>,
+}
+
+impl Model {
+    pub fn new(workspaces: u8, outputs: Vec<Rect>) -> Self {
+        Self { workspaces: workspaces.max(1), current: 0, outputs, clients: Vec::new(), history: Vec::new() }
+    }
+
+    pub fn add(&mut self, id: WinId, wanted: Rect, title: &str) {
+        self.remove(id);
+        let rect = self.clamp(wanted);
+        let client = Client { rect, title: truncate(title), workspace: self.current, maximized: false, minimized: false, restore: rect };
+        self.clients.push((id, client));
+        self.history.push(id);
+    }
+
+    pub fn remove(&mut self, id: WinId) {
+        self.clients.retain(|(i, _)| *i != id);
+        self.history.retain(|i| *i != id);
+    }
+
+    pub fn focus(&mut self, id: WinId) {
+        let Some(c) = self.get_mut(id) else { return };
+        c.minimized = false;
+        self.current = c.workspace;
+        self.history.retain(|i| *i != id);
+        self.history.push(id);
+    }
+
+    pub fn focused(&self) -> Option<WinId> {
+        self.history.iter().rev().copied().find(|id| self.get(*id).is_some_and(|c| self.shown(c)))
+    }
+
+    pub fn switch(&mut self, ws: u8) {
+        if ws < self.workspaces {
+            self.current = ws;
+        }
+    }
+
+    pub fn send_to(&mut self, id: WinId, ws: u8) {
+        if ws < self.workspaces {
+            if let Some(c) = self.get_mut(id) {
+                c.workspace = ws;
+            }
+        }
+    }
+
+    pub fn visible(&self) -> Vec<WinId> {
+        self.clients.iter().filter(|(_, c)| self.shown(c)).map(|(i, _)| *i).collect()
+    }
+
+    pub fn toggle_maximize(&mut self, id: WinId) {
+        let Some(rect) = self.get(id).map(|c| c.rect) else { return };
+        let full = self.work_area(rect);
+        if let Some(c) = self.get_mut(id) {
+            c.maximized = !c.maximized;
+            if c.maximized {
+                c.restore = c.rect;
+                c.rect = full;
+            } else {
+                c.rect = c.restore;
+            }
+        }
+    }
+
+    pub fn minimize(&mut self, id: WinId) {
+        if let Some(c) = self.get_mut(id) {
+            c.minimized = true;
+        }
+    }
+
+    pub fn set_title(&mut self, id: WinId, title: &str) {
+        if let Some(c) = self.get_mut(id) {
+            c.title = truncate(title);
+        }
+    }
+
+    pub fn set_rect(&mut self, id: WinId, wanted: Rect) {
+        let rect = self.clamp(wanted);
+        if let Some(c) = self.get_mut(id) {
+            c.rect = rect;
+            c.maximized = false;
+        }
+    }
+
+    pub fn get(&self, id: WinId) -> Option<&Client> {
+        self.clients.iter().find(|(i, _)| *i == id).map(|(_, c)| c)
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = WinId> + '_ {
+        self.clients.iter().map(|(i, _)| *i)
+    }
+
+    pub fn current(&self) -> u8 {
+        self.current
+    }
+
+    pub fn workspaces(&self) -> u8 {
+        self.workspaces
+    }
+
+    pub fn outputs(&self) -> &[Rect] {
+        &self.outputs
+    }
+
+    fn get_mut(&mut self, id: WinId) -> Option<&mut Client> {
+        self.clients.iter_mut().find(|(i, _)| *i == id).map(|(_, c)| c)
+    }
+
+    fn shown(&self, c: &Client) -> bool {
+        c.workspace == self.current && !c.minimized
+    }
+
+    /// Usable area of the output holding the centre of `r`.
+    fn work_area(&self, r: Rect) -> Rect {
+        let cx = r.x.saturating_add((r.w / 2).min(i32::MAX as u32) as i32);
+        let cy = r.y.saturating_add((r.h / 2).min(i32::MAX as u32) as i32);
+        let holds = |o: &Rect| cx >= o.x && cy >= o.y && cx < o.x + o.w as i32 && cy < o.y + o.h as i32;
+        let i = self.outputs.iter().position(holds).unwrap_or(0);
+        let mut area = self.outputs.get(i).copied().unwrap_or(Rect { x: 0, y: 0, w: 640, h: 480 });
+        if i == 0 {
+            area.h = area.h.saturating_sub(PANEL_H).max(1);
+        }
+        area
+    }
+
+    fn clamp(&self, r: Rect) -> Rect {
+        let a = self.work_area(r);
+        let w = r.w.clamp(1, a.w.max(1));
+        let h = r.h.clamp(1, a.h.max(1));
+        Rect { x: r.x.clamp(a.x, a.x + (a.w - w) as i32), y: r.y.clamp(a.y, a.y + (a.h - h) as i32), w, h }
+    }
+}
+
+fn truncate(title: &str) -> String {
+    title.chars().take(TITLE_MAX).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SCREEN: Rect = Rect { x: 0, y: 0, w: 1280, h: 720 };
+    fn model() -> Model { Model::new(4, vec![SCREEN]) }
+    fn r() -> Rect { Rect { x: 10, y: 50, w: 300, h: 200 } }
+
+    #[test]
+    fn removing_focused_focuses_previous() {
+        let mut m = model();
+        m.add(1, r(), "a"); m.add(2, r(), "b");
+        m.remove(2);
+        assert_eq!(m.focused(), Some(1));
+    }
+    #[test]
+    fn switch_hides_other_workspace() {
+        let mut m = model();
+        m.add(1, r(), "a");
+        m.switch(1);
+        assert!(m.visible().is_empty());
+        assert_eq!(m.focused(), None);
+        m.add(2, r(), "b");
+        m.send_to(2, 0);
+        assert!(m.visible().is_empty());
+        m.switch(0);
+        assert_eq!(m.visible(), vec![1, 2]);
+    }
+    #[test]
+    fn huge_and_zero_sizes_clamped() {
+        let mut m = model();
+        m.add(1, Rect { x: i32::MAX, y: -5000, w: 100_000, h: 0 }, "a");
+        let c = m.get(1).unwrap().rect;
+        assert!(c.w <= 1280 && c.h >= 1);
+        assert!(c.x >= 0 && c.y >= 0 && c.y as u32 + c.h <= 720 - PANEL_H);
+    }
+    #[test]
+    fn long_title_truncated() {
+        let mut m = model();
+        m.add(1, r(), &"é".repeat(100_000));
+        assert!(m.get(1).unwrap().title.chars().count() <= 256);
+    }
+    #[test]
+    fn maximize_restores_previous_rect() {
+        let mut m = model();
+        m.add(1, r(), "a");
+        m.toggle_maximize(1);
+        assert_eq!(m.get(1).unwrap().rect, Rect { x: 0, y: 0, w: 1280, h: 720 - PANEL_H });
+        m.toggle_maximize(1);
+        assert_eq!(m.get(1).unwrap().rect, r());
+    }
+    #[test]
+    fn invalid_workspace_ignored() {
+        let mut m = model();
+        m.add(1, r(), "a");
+        m.switch(9); m.send_to(1, 9);
+        assert_eq!(m.visible(), vec![1]);
+    }
+    #[test]
+    fn minimize_hides_and_focus_restores() {
+        let mut m = model();
+        m.add(1, r(), "a"); m.add(2, r(), "b");
+        m.minimize(2);
+        assert_eq!((m.visible(), m.focused()), (vec![1], Some(1)));
+        m.focus(2);
+        assert_eq!((m.visible(), m.focused()), (vec![1, 2], Some(2)));
+    }
+}
