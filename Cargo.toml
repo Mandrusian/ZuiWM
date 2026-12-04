@@ -22,4 +22,4 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
-x11rb = { version = "0.13", features = ["xtest"] }
+x11rb = { version = "0.13", features = ["xtest", "xfixes"] }

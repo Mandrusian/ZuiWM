@@ -40,7 +40,12 @@ pub fn load(path: &Path) -> (Config, Option<String>) {
     };
     match toml::from_str(&text) {
         Ok(c) => (c, None),
-        Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+        Err(e) => {
+            let line = e.span().map_or(1, |s| text[..s.start.min(text.len())].matches('\n').count() + 1);
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let reason = e.message().replace('\n', " ");
+            (Config::default(), Some(format!("{name} line {line}: {reason}")))
+        }
     }
 }
 
@@ -61,6 +66,12 @@ mod tests {
         let (c, e) = load(&tmp("workspaces = ["));
         assert_eq!(c.workspaces, 4);
         assert!(e.is_some());
+    }
+    #[test]
+    fn error_names_line_and_reason_on_one_line() {
+        let e = load(&tmp("theme = \"dark\"\nworkspaces = [")).1.unwrap();
+        let short = e.lines().next().unwrap();
+        assert!(e.lines().count() == 1 && short.contains("line 2:"), "{e}");
     }
     #[test]
     fn missing_file_is_silent() {

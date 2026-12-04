@@ -10,7 +10,7 @@ Measured with `scripts/ram.sh` (PSS, release build) in a virtual X server, Xvfb,
 
 ## Install
 
-Build needs Rust. Running needs an X server, `xinit` and `dbus-run-session`. Inter (or DejaVu Sans) and the Papirus icon theme are recommended.
+Build needs Rust. Running needs a 24-bit X server, `xinit`, `xauth` and `dbus-run-session`. Inter (or DejaVu Sans) and the Papirus icon theme are recommended.
 
 ```sh
 make

@@ -45,6 +45,11 @@ impl Wm {
     pub(super) fn unframe(&mut self, win: Window, alive: bool) -> Res {
         let Some(frame) = self.frames.remove(&win) else { return Ok(()) };
         if alive {
+            // A leftover synchronous grab would freeze the pointer on the next click.
+            self.conn.ungrab_button(ButtonIndex::ANY, win, ModMask::ANY)?;
+            self.set32(win, self.atoms.WM_STATE, self.atoms.WM_STATE, &[0, NONE])?;
+            self.conn.delete_property(win, self.atoms._NET_WM_DESKTOP)?;
+            self.conn.delete_property(win, self.atoms._NET_WM_STATE)?;
             // The client may be gone already; errors arrive later and are only logged.
             let r = self.model.get(win).map(|c| c.rect).unwrap_or_default();
             self.conn.reparent_window(win, self.root, r.x as i16, r.y as i16)?;
@@ -62,7 +67,7 @@ impl Wm {
     pub(super) fn place(&self, win: WinId) -> Res {
         let (Some(c), Some(&frame)) = (self.model.get(win), self.frames.get(&win)) else { return Ok(()) };
         let r = c.rect;
-        let top = if c.fullscreen { 0 } else { TITLE_H.min(r.h.saturating_sub(1)) };
+        let top = if c.fullscreen || !c.decorated { 0 } else { TITLE_H.min(r.h.saturating_sub(1)) };
         let h = r.h.saturating_sub(top).max(1);
         self.conn.configure_window(frame, &ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w).height(r.h.max(1)))?;
         self.conn.configure_window(win, &ConfigureWindowAux::new().x(0).y(top as i32).width(r.w).height(h).border_width(0))?;
@@ -71,7 +76,7 @@ impl Wm {
             x: r.x as i16, y: (r.y + top as i32) as i16, width: r.w as u16, height: h as u16, border_width: 0, override_redirect: false,
         };
         self.conn.send_event(false, win, EventMask::STRUCTURE_NOTIFY, notify)?;
-        self.round_corners(frame, r, !c.fullscreen && !c.maximized)?;
+        self.round_corners(frame, r, c.decorated && !c.fullscreen && !c.maximized)?;
         self.draw(win)
     }
 
@@ -89,7 +94,7 @@ impl Wm {
 
     pub(super) fn draw(&self, win: WinId) -> Res {
         let (Some(c), Some(&frame)) = (self.model.get(win), self.frames.get(&win)) else { return Ok(()) };
-        if c.fullscreen {
+        if c.fullscreen || !c.decorated {
             return Ok(());
         }
         let p = self.palette;
@@ -124,17 +129,21 @@ impl Wm {
             self.conn.allow_events(Allow::REPLAY_POINTER, e.time)?;
             return Ok(());
         }
-        let Some(win) = self.client_of_frame(e.event) else { return Ok(()) };
+        let Some(win) = self.client_of_frame(e.event) else {
+            // Never leave a synchronous grab waiting.
+            self.conn.allow_events(Allow::REPLAY_POINTER, e.time)?;
+            return Ok(());
+        };
         self.model.focus(win);
-        let Some(start) = self.model.get(win).map(|c| c.rect) else { return Ok(()) };
+        let Some((start, decorated)) = self.model.get(win).map(|c| (c.rect, c.decorated)) else { return Ok(()) };
         let pointer = (e.root_x, e.root_y);
         if super_held {
             self.drag = Some(Drag { win, resize: e.detail == 3, pointer, start });
-        } else if e.detail == 1 && e.event_y >= 0 && (e.event_y as u32) < TITLE_H {
+        } else if e.detail == 1 && decorated && e.event_y >= 0 && (e.event_y as u32) < TITLE_H {
             let from_right = start.w.saturating_sub(e.event_x.max(0) as u32);
             match from_right.saturating_sub(1) / BUTTON {
                 0 => self.close(win)?,
-                1 => self.model.toggle_maximize(win),
+                1 => self.maximize(win),
                 2 => self.model.minimize(win),
                 _ => self.drag = Some(Drag { win, resize: false, pointer, start }),
             }
@@ -150,8 +159,12 @@ impl Wm {
         }
         let mut r = d.start;
         if d.resize {
-            r.w = (r.w as i32 + dx).max(120) as u32;
-            r.h = (r.h as i32 + dy).max(TITLE_H as i32 + 40) as u32;
+            let Some(c) = self.model.get(d.win) else { return Ok(()) };
+            let top = if c.decorated { TITLE_H } else { 0 };
+            let w = (r.w as i32 + dx).max(120) as u32;
+            let h = ((r.h as i32 + dy).max(top as i32 + 40) as u32).saturating_sub(top);
+            let (w, h) = c.hints.constrain(w, h);
+            (r.w, r.h) = (w, h + top);
         } else {
             r.x += dx;
             r.y += dy;

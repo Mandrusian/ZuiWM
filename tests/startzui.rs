@@ -50,11 +50,19 @@ fn startzui_runs_supervised_session_and_logs() {
     stub(&bin, "xinit", "printf '%s\\n' \"$@\"");
     stub(&bin, "dbus-run-session", "");
     stub(&bin, "zuiwm", "");
+    stub(&bin, "xauth", "echo \"$@\" >> \"$HOME/xauth.args\"");
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let out = startzui(&path, &home, &[("XDG_VTNR", "3")]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let log = std::fs::read_to_string(home.join(".local/state/zuiwm/session.log")).unwrap();
     // xinit needs a full client path, and its first "--" starts the server arguments
     let b = bin.display();
-    assert_eq!(log, format!("{b}/dbus-run-session\n{b}/zuiwm\n--supervise\n--\nvt3\n"));
+    let auth = home.join(".local/state/zuiwm/Xauthority");
+    let a = auth.display();
+    assert!(log.starts_with(&format!("{b}/dbus-run-session\n{b}/zuiwm\n--supervise\n--\n:")), "{log}");
+    // The X server must demand a cookie and not listen on the network.
+    assert!(log.ends_with(&format!("vt3\n-auth\n{a}\n-nolisten\ntcp\n")), "{log}");
+    let args = std::fs::read_to_string(home.join("xauth.args")).unwrap();
+    assert!(args.contains(&format!("-f {a} add :")), "{args}");
+    assert_eq!(std::fs::metadata(auth).unwrap().permissions().mode() & 0o077, 0);
 }

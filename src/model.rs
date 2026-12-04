@@ -11,6 +11,38 @@ pub struct Rect {
     pub h: u32,
 }
 
+/// Client size limits from `WM_NORMAL_HINTS`; zero means unset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hints {
+    pub min: (u32, u32),
+    pub max: (u32, u32),
+    pub inc: (u32, u32),
+    pub base: (u32, u32),
+}
+
+impl Hints {
+    pub fn constrain(&self, w: u32, h: u32) -> (u32, u32) {
+        let axis = |v: u32, min: u32, max: u32, inc: u32, base: u32| {
+            const LIMIT: u32 = 65535;
+            let (min, base) = (min.min(LIMIT), base.min(LIMIT));
+            let mut v = v.max(min);
+            if max > 0 {
+                v = v.min(max.max(min));
+            }
+            if inc > 1 && v > base {
+                let snapped = base + (v - base) / inc * inc;
+                v = if snapped < min { snapped.saturating_add(inc) } else { snapped };
+            }
+            v.clamp(1, LIMIT)
+        };
+        (axis(w, self.min.0, self.max.0, self.inc.0, self.base.0), axis(h, self.min.1, self.max.1, self.inc.1, self.base.1))
+    }
+
+    pub fn fixed(&self) -> bool {
+        self.max.0 > 0 && self.max.1 > 0 && self.max.0 <= self.min.0 && self.max.1 <= self.min.1
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     /// Frame rectangle, title bar included.
@@ -20,6 +52,10 @@ pub struct Client {
     pub maximized: bool,
     pub minimized: bool,
     pub fullscreen: bool,
+    /// False when the client draws its own title bar.
+    pub decorated: bool,
+    pub hints: Hints,
+    parent: Option<WinId>,
     restore: Rect,
 }
 
@@ -42,7 +78,7 @@ impl Model {
     pub fn add(&mut self, id: WinId, wanted: Rect, title: &str) {
         self.remove(id);
         let rect = self.clamp(wanted);
-        let client = Client { rect, title: truncate(title), workspace: self.current, maximized: false, minimized: false, fullscreen: false, restore: rect };
+        let client = Client { rect, title: truncate(title), workspace: self.current, maximized: false, minimized: false, fullscreen: false, decorated: true, hints: Hints::default(), parent: None, restore: rect };
         self.clients.push((id, client));
         self.history.push(id);
     }
@@ -72,8 +108,10 @@ impl Model {
 
     pub fn send_to(&mut self, id: WinId, ws: u8) {
         if ws < self.workspaces {
-            if let Some(c) = self.get_mut(id) {
-                c.workspace = ws;
+            for id in self.family(id) {
+                if let Some(c) = self.get_mut(id) {
+                    c.workspace = ws;
+                }
             }
         }
     }
@@ -121,9 +159,42 @@ impl Model {
         }
     }
 
-    pub fn minimize(&mut self, id: WinId) {
+    /// Records what the client said about itself when it was first managed.
+    pub fn describe(&mut self, id: WinId, hints: Hints, decorated: bool) {
         if let Some(c) = self.get_mut(id) {
-            c.minimized = true;
+            c.hints = hints;
+            c.decorated = decorated;
+        }
+    }
+
+    pub fn set_parent(&mut self, id: WinId, parent: WinId) {
+        if id != parent && self.get(parent).is_some() {
+            if let Some(c) = self.get_mut(id) {
+                c.parent = Some(parent);
+            }
+        }
+    }
+
+    /// `id` followed by its dialogs, and theirs: bottom to top.
+    pub fn family(&self, id: WinId) -> Vec<WinId> {
+        let mut all = vec![id];
+        let mut next = 0;
+        while next < all.len() {
+            for (child, c) in &self.clients {
+                if c.parent == Some(all[next]) && !all.contains(child) {
+                    all.push(*child);
+                }
+            }
+            next += 1;
+        }
+        all
+    }
+
+    pub fn minimize(&mut self, id: WinId) {
+        for id in self.family(id) {
+            if let Some(c) = self.get_mut(id) {
+                c.minimized = true;
+            }
         }
     }
 
@@ -203,7 +274,14 @@ impl Model {
         let cx = r.x.saturating_add((r.w / 2).min(i32::MAX as u32) as i32);
         let cy = r.y.saturating_add((r.h / 2).min(i32::MAX as u32) as i32);
         let holds = |o: &Rect| cx >= o.x && cy >= o.y && cx < o.x + o.w as i32 && cy < o.y + o.h as i32;
-        let i = self.outputs.iter().position(holds).unwrap_or(0);
+        // Off every monitor (dragged past an edge): the nearest one wins.
+        let distance = |o: &Rect| {
+            let dx = (i64::from(o.x) - i64::from(cx)).max(i64::from(cx) - i64::from(o.x) - i64::from(o.w)).max(0);
+            let dy = (i64::from(o.y) - i64::from(cy)).max(i64::from(cy) - i64::from(o.y) - i64::from(o.h)).max(0);
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+        };
+        let nearest = || (0..self.outputs.len()).min_by_key(|i| distance(&self.outputs[*i])).unwrap_or(0);
+        let i = self.outputs.iter().position(holds).unwrap_or_else(nearest);
         let mut area = self.outputs.get(i).copied().unwrap_or(Rect { x: 0, y: 0, w: 640, h: 480 });
         if i == 0 {
             area.h = area.h.saturating_sub(PANEL_H).max(1);
@@ -310,6 +388,36 @@ mod tests {
         let mut m = model();
         m.set_outputs(vec![]);
         assert_eq!(m.outputs(), [SCREEN]);
+    }
+    #[test]
+    fn window_dragged_past_second_monitor_stays_on_it() {
+        let right = Rect { x: 1280, y: 0, w: 1280, h: 720 };
+        let mut m = Model::new(4, vec![SCREEN, right]);
+        m.add(1, Rect { x: 1500, y: 50, w: 300, h: 200 }, "a");
+        m.set_rect(1, Rect { x: 4000, y: 900, w: 300, h: 200 });
+        assert!(m.get(1).unwrap().rect.x >= 1280);
+    }
+    #[test]
+    fn size_hints_are_applied_and_nonsense_survives() {
+        let h = Hints { min: (200, 100), max: (400, 300), inc: (10, 20), base: (4, 4) };
+        assert_eq!(h.constrain(1000, 1000), (394, 284));
+        assert_eq!(h.constrain(1, 1), (204, 104));
+        let bad = Hints { min: (u32::MAX, u32::MAX), max: (1, 1), inc: (u32::MAX, 0), base: (u32::MAX, 0) };
+        let (w, h) = bad.constrain(300, 200);
+        assert!(w >= 1 && h >= 1 && w <= 65535 && h <= 65535);
+    }
+    #[test]
+    fn dialogs_follow_their_parent() {
+        let mut m = model();
+        m.add(1, r(), "a"); m.add(2, r(), "dialog"); m.set_parent(2, 1);
+        m.focus(1);
+        assert_eq!(m.family(1), vec![1, 2]);
+        m.send_to(1, 2);
+        assert_eq!(m.get(2).unwrap().workspace, 2);
+        m.minimize(1);
+        assert!(m.get(2).unwrap().minimized);
+        m.set_parent(1, 2);
+        assert_eq!(m.family(1), vec![1, 2], "a loop of parents must end");
     }
     #[test]
     fn invalid_workspace_ignored() {

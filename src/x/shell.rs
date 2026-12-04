@@ -1,7 +1,7 @@
 //! The panel and app menu windows.
 use super::{Res, Wm};
 use crate::apps::{self, App};
-use crate::menu::{Key, Outcome, Search};
+use crate::menu::{rows_for, Key, Outcome, Search};
 use crate::model::{Rect, PANEL_H};
 use crate::panel::{self, Item};
 use crate::ui::{icon, Canvas};
@@ -13,9 +13,8 @@ use x11rb::{CURRENT_TIME, NONE};
 
 const MENU_W: u32 = 360;
 const ROW_H: u32 = 36;
-const ROWS: usize = 10;
-/// Search field, rows and the Log out line.
-const MENU_H: u32 = 48 + ROWS as u32 * ROW_H + 44;
+/// Search field, ten rows and the Log out line.
+const MENU_H: u32 = 48 + 10 * ROW_H + 44;
 
 pub enum TrayIcon {
     Window(Window),
@@ -27,6 +26,8 @@ pub struct OpenMenu {
     apps: Vec<App>,
     search: Search,
     area: Rect,
+    /// Log out was clicked once and waits for a second click.
+    confirm: bool,
 }
 
 fn app_dirs() -> Vec<PathBuf> {
@@ -69,12 +70,10 @@ impl Wm {
         panel::layout(self.panel_rect().w, m.workspaces(), &tasks, self.tray.len())
     }
 
-    /// Positions, raises and redraws the panel. Fullscreen windows cover it.
+    /// Positions and redraws the panel. Stacking is `restack`'s job.
     pub(super) fn refresh_panel(&self) -> Res {
         let r = self.panel_rect();
-        let covered = self.model.focused().and_then(|id| self.model.get(id)).is_some_and(|c| c.fullscreen);
-        let stack = if covered { StackMode::BELOW } else { StackMode::ABOVE };
-        self.conn.configure_window(self.panel, &ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w).height(r.h).stack_mode(stack))?;
+        self.conn.configure_window(self.panel, &ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w).height(r.h))?;
         self.draw_panel()
     }
 
@@ -138,6 +137,7 @@ impl Wm {
     pub(super) fn panel_click(&mut self, x: i16, button: u8) -> Res {
         let x = i32::from(x);
         let hit = self.panel_items().into_iter().find(|(_, r)| x >= r.x && x < r.x + r.w as i32);
+        let hit = hit.filter(|(i, _)| button == 1 || (button == 3 && matches!(i, Item::Tray(_))));
         match hit.map(|(i, _)| i) {
             Some(Item::Menu) => return self.toggle_menu(),
             Some(Item::Workspace(n)) => self.model.switch(n),
@@ -162,9 +162,16 @@ impl Wm {
         let win = self.create_popup(area, EventMask::BUTTON_PRESS)?;
         self.conn.map_window(win)?;
         self.conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
-        self.conn.grab_keyboard(false, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?.reply()?;
-        self.conn.grab_pointer(false, win, EventMask::BUTTON_PRESS, GrabMode::ASYNC, GrabMode::ASYNC, NONE, NONE, CURRENT_TIME)?.reply()?;
-        self.menu = Some(OpenMenu { win, apps: apps::scan(&app_dirs()), search: Search::default(), area });
+        let keyboard = self.conn.grab_keyboard(false, win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)?.reply()?.status;
+        let pointer = self.conn.grab_pointer(false, win, EventMask::BUTTON_PRESS, GrabMode::ASYNC, GrabMode::ASYNC, NONE, NONE, CURRENT_TIME)?.reply()?.status;
+        if keyboard != GrabStatus::SUCCESS || pointer != GrabStatus::SUCCESS {
+            // Someone else holds the input: a menu we cannot control is worse than none.
+            self.conn.ungrab_keyboard(CURRENT_TIME)?;
+            self.conn.ungrab_pointer(CURRENT_TIME)?;
+            self.conn.destroy_window(win)?;
+            return Ok(());
+        }
+        self.menu = Some(OpenMenu { win, apps: apps::scan(&app_dirs()), search: Search::default(), area, confirm: false });
         self.draw_menu()?;
         self.draw_panel()
     }
@@ -185,11 +192,12 @@ impl Wm {
         c.fill_round(Rect { x: 0, y: 0, w, h }, 0.0, p.bg);
         c.fill_round(Rect { x: 8, y: 8, w: w.saturating_sub(16), h: 32 }, 8.0, p.raised);
         let list = apps::filter(&m.apps, &m.search.query);
-        let first = (m.search.selected + 1).saturating_sub(ROWS);
+        let rows = rows_for(h);
+        let first = (m.search.selected + 1).saturating_sub(rows);
         if let Some(font) = &self.font {
             let (query, ink) = if m.search.query.is_empty() { ("Search apps", p.muted) } else { (m.search.query.as_str(), p.text) };
             c.text(font, 20, 16, query, 14.0, ink, w.saturating_sub(40));
-            for (row, app) in list.iter().skip(first).take(ROWS).enumerate() {
+            for (row, app) in list.iter().skip(first).take(rows).enumerate() {
                 let y = 48 + row as i32 * ROW_H as i32;
                 if first + row == m.search.selected {
                     c.fill_round(Rect { x: 8, y, w: w.saturating_sub(16), h: ROW_H }, 8.0, p.raised);
@@ -199,7 +207,8 @@ impl Wm {
                 }
                 c.text(font, 52, y + 10, &app.name, 14.0, p.text, w.saturating_sub(68));
             }
-            c.text(font, 20, h as i32 - 30, "Log out", 14.0, p.muted, 120);
+            let (label, ink) = if m.confirm { ("Click again to log out", p.danger) } else { ("Log out", p.muted) };
+            c.text(font, 20, h as i32 - 30, label, 14.0, ink, w.saturating_sub(40));
         }
         Ok(c.present(&self.conn, m.win, self.gc)?)
     }
@@ -227,19 +236,34 @@ impl Wm {
     }
 
     /// Coordinates are relative to the menu, which holds the pointer grab.
-    pub(super) fn menu_click(&mut self, x: i16, y: i16) -> Res {
-        let Some(m) = &self.menu else { return Ok(()) };
+    pub(super) fn menu_click(&mut self, button: u8, x: i16, y: i16) -> Res {
+        let Some(m) = self.menu.as_mut() else { return Ok(()) };
         let (x, y) = (i32::from(x), i32::from(y));
+        if button == 4 || button == 5 {
+            let listed = apps::filter(&m.apps, &m.search.query).len();
+            m.search.press(if button == 4 { Key::Up } else { Key::Down }, listed);
+            return self.draw_menu();
+        }
         if x < 0 || y < 0 || x >= m.area.w as i32 || y >= m.area.h as i32 {
             return self.close_menu();
         }
-        if y >= m.area.h as i32 - 44 {
-            self.quit = true;
-        } else if y >= 48 {
-            let first = (m.search.selected + 1).saturating_sub(ROWS);
-            return self.choose(first + (y - 48) as usize / ROW_H as usize);
+        if button != 1 {
+            return Ok(());
         }
-        Ok(())
+        if y >= m.area.h as i32 - 44 {
+            if std::mem::replace(&mut m.confirm, true) {
+                self.quit = true;
+                return Ok(());
+            }
+            return self.draw_menu();
+        }
+        m.confirm = false;
+        let rows = rows_for(m.area.h);
+        if y >= 48 && ((y - 48) as u32 / ROW_H) < rows as u32 {
+            let first = (m.search.selected + 1).saturating_sub(rows);
+            return self.choose(first + ((y - 48) as u32 / ROW_H) as usize);
+        }
+        self.draw_menu()
     }
 
     fn choose(&mut self, index: usize) -> Res {

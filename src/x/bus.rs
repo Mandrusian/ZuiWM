@@ -94,6 +94,7 @@ impl Wm {
                 });
             }
         }
+        self.raise_popups()?;
         self.draw_notes()
     }
 
@@ -150,7 +151,11 @@ impl Wm {
         let area = Rect { x: left, y: panel.y - h as i32 - 4, w: 220, h };
         let win = self.create_popup(area, EventMask::BUTTON_PRESS)?;
         self.conn.map_window(win)?;
-        self.conn.grab_pointer(false, win, EventMask::BUTTON_PRESS, GrabMode::ASYNC, GrabMode::ASYNC, NONE, NONE, CURRENT_TIME)?.reply()?;
+        let grab = self.conn.grab_pointer(false, win, EventMask::BUTTON_PRESS, GrabMode::ASYNC, GrabMode::ASYNC, NONE, NONE, CURRENT_TIME)?.reply()?;
+        if grab.status != GrabStatus::SUCCESS {
+            self.conn.destroy_window(win)?;
+            return Ok(());
+        }
         self.tray_menu = Some(TrayMenu { win, id, items, area });
         self.draw_tray_menu()
     }
@@ -176,9 +181,16 @@ impl Wm {
         Ok(())
     }
 
-    pub(super) fn tray_menu_click(&mut self, x: i16, y: i16) -> Res {
+    pub(super) fn tray_menu_window(&self) -> Option<Window> {
+        self.tray_menu.as_ref().map(|m| m.win)
+    }
+
+    pub(super) fn tray_menu_click(&mut self, button: u8, x: i16, y: i16) -> Res {
+        if button > 3 {
+            return Ok(());
+        }
         let Some(m) = &self.tray_menu else { return Ok(()) };
-        let inside = x >= 0 && y >= 4 && (x as u32) < m.area.w && (y as u32) < m.area.h;
+        let inside = button == 1 && x >= 0 && y >= 4 && (x as u32) < m.area.w && (y as u32) < m.area.h;
         if let Some(&(item, _)) = inside.then(|| m.items.get((y as usize - 4) / ENTRY_H as usize)).flatten() {
             self.send_bus(BusCmd::MenuClick { id: m.id.clone(), item });
         }

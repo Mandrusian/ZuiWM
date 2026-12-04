@@ -15,6 +15,7 @@ need() {
 
 need xinit >/dev/null
 # xinit only treats its client as a program if given as a path.
+need xauth >/dev/null
 dbus=$(need dbus-run-session)
 zuiwm=$(need zuiwm)
 
@@ -24,5 +25,16 @@ mkdir -p "$state"
 [ ! -f "$log" ] || mv -f "$log" "$log.old"
 echo "startzui: logging to $log"
 
-# The "--" ends the client command; what follows goes to the X server.
-exec xinit "$dbus" "$zuiwm" --supervise -- ${XDG_VTNR:+"vt$XDG_VTNR"} >"$log" 2>&1
+# First free display number.
+n=0
+while [ -e "/tmp/.X$n-lock" ]; do n=$((n + 1)); done
+
+# Without a cookie any local user could connect to the X server and read input.
+auth=$state/Xauthority
+cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+(umask 077 && rm -f "$auth" && : >"$auth")
+xauth -q -f "$auth" add ":$n" . "$cookie"
+export XAUTHORITY="$auth"
+
+# The first "--" ends the client command; what follows goes to the X server.
+exec xinit "$dbus" "$zuiwm" --supervise -- ":$n" ${XDG_VTNR:+"vt$XDG_VTNR"} -auth "$auth" -nolisten tcp >"$log" 2>&1

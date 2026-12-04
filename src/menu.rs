@@ -1,5 +1,10 @@
 //! The app menu's search box and selection, independent of drawing.
 
+/// Menu rows that fit above the Log out line in a menu `h` pixels tall.
+pub fn rows_for(h: u32) -> usize {
+    (h.saturating_sub(48 + 44) / 36).clamp(1, 10) as usize
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -58,6 +63,12 @@ mod tests {
         assert_eq!((m.query.as_str(), m.selected), ("f", 0));
         m.press(Key::Backspace, 5);
         assert_eq!(m.query, "");
+    }
+    #[test]
+    fn short_screens_get_fewer_rows() {
+        assert_eq!(rows_for(488), 10);
+        assert_eq!(rows_for(440), 9);
+        assert_eq!(rows_for(10), 1);
     }
     #[test]
     fn selection_stays_in_range() {

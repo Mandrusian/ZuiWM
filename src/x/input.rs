@@ -63,7 +63,7 @@ impl Wm {
             (Action::Workspace(n), _) => self.model.switch(n),
             (Action::SendTo(n), Some(w)) => self.model.send_to(w, n),
             (Action::Close, Some(w)) => return self.close(w),
-            (Action::Maximize, Some(w)) => self.model.toggle_maximize(w),
+            (Action::Maximize, Some(w)) => self.maximize(w),
             (Action::Minimize, Some(w)) => self.model.minimize(w),
             (_, None) => {}
         }
