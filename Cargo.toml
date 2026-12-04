@@ -9,6 +9,7 @@ description = "A light, modern, minimalist X11 window manager"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+x11rb = { version = "0.13", features = ["randr", "shape"] }
 
 [profile.release]
 lto = true

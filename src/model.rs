@@ -19,6 +19,7 @@ pub struct Client {
     pub workspace: u8,
     pub maximized: bool,
     pub minimized: bool,
+    pub fullscreen: bool,
     restore: Rect,
 }
 
@@ -41,7 +42,7 @@ impl Model {
     pub fn add(&mut self, id: WinId, wanted: Rect, title: &str) {
         self.remove(id);
         let rect = self.clamp(wanted);
-        let client = Client { rect, title: truncate(title), workspace: self.current, maximized: false, minimized: false, restore: rect };
+        let client = Client { rect, title: truncate(title), workspace: self.current, maximized: false, minimized: false, fullscreen: false, restore: rect };
         self.clients.push((id, client));
         self.history.push(id);
     }
@@ -89,6 +90,26 @@ impl Model {
             if c.maximized {
                 c.restore = c.rect;
                 c.rect = full;
+            } else {
+                c.rect = c.restore;
+            }
+        }
+    }
+
+    pub fn set_fullscreen(&mut self, id: WinId, on: bool) {
+        let Some(rect) = self.get(id).map(|c| c.rect) else { return };
+        let mut screen = self.work_area(rect);
+        if self.outputs.first().is_some_and(|o| o.x == screen.x && o.y == screen.y) {
+            screen = self.outputs[0];
+        }
+        if let Some(c) = self.get_mut(id) {
+            if c.fullscreen == on {
+                return;
+            }
+            c.fullscreen = on;
+            if on {
+                c.restore = c.rect;
+                c.rect = screen;
             } else {
                 c.rect = c.restore;
             }
@@ -216,6 +237,15 @@ mod tests {
         m.toggle_maximize(1);
         assert_eq!(m.get(1).unwrap().rect, Rect { x: 0, y: 0, w: 1280, h: 720 - PANEL_H });
         m.toggle_maximize(1);
+        assert_eq!(m.get(1).unwrap().rect, r());
+    }
+    #[test]
+    fn fullscreen_covers_panel_and_restores() {
+        let mut m = model();
+        m.add(1, r(), "a");
+        m.set_fullscreen(1, true);
+        assert_eq!(m.get(1).unwrap().rect, SCREEN);
+        m.set_fullscreen(1, false);
         assert_eq!(m.get(1).unwrap().rect, r());
     }
     #[test]

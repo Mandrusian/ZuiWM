@@ -1,0 +1,252 @@
+//! The window manager proper: turns X events into model changes and back.
+pub mod props;
+
+use crate::config::Config;
+use crate::model::{Model, Rect, WinId};
+use anyhow::{anyhow, Context};
+use std::collections::{HashMap, HashSet};
+use x11rb::connection::Connection;
+use x11rb::errors::ReplyError;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+use x11rb::{CURRENT_TIME, NONE};
+
+x11rb::atom_manager! {
+    pub Atoms: AtomsCookie {
+        UTF8_STRING, WM_PROTOCOLS, WM_DELETE_WINDOW, WM_STATE,
+        _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK, _NET_WM_NAME, _NET_CLIENT_LIST,
+        _NET_ACTIVE_WINDOW, _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP,
+        _NET_WM_DESKTOP, _NET_CLOSE_WINDOW, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN,
+    }
+}
+
+type Res = Result<(), ReplyError>;
+
+pub struct Wm {
+    conn: RustConnection,
+    root: Window,
+    atoms: Atoms,
+    check: Window,
+    model: Model,
+    mapped: HashSet<WinId>,
+    /// UnmapNotify events we caused ourselves and must not treat as withdrawal.
+    ignore_unmap: HashMap<WinId, u32>,
+}
+
+impl Wm {
+    pub fn new(conn: RustConnection, screen: usize, config: Config) -> anyhow::Result<Wm> {
+        let s = &conn.setup().roots[screen];
+        let root = s.root;
+        let screen_rect = Rect { x: 0, y: 0, w: s.width_in_pixels.into(), h: s.height_in_pixels.into() };
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask))?
+            .check()
+            .map_err(|_| anyhow!("another window manager is running"))?;
+        let atoms = Atoms::new(&conn)?.reply().context("interning atoms")?;
+        let check = conn.generate_id()?;
+        conn.create_window(0, check, root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?;
+        let model = Model::new(config.workspaces, vec![screen_rect]);
+        let wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), ignore_unmap: HashMap::new() };
+        wm.announce()?;
+        Ok(wm)
+    }
+
+    fn announce(&self) -> Res {
+        let a = &self.atoms;
+        let supported = [
+            a._NET_SUPPORTING_WM_CHECK, a._NET_WM_NAME, a._NET_CLIENT_LIST, a._NET_ACTIVE_WINDOW,
+            a._NET_NUMBER_OF_DESKTOPS, a._NET_CURRENT_DESKTOP, a._NET_WM_DESKTOP, a._NET_CLOSE_WINDOW,
+            a._NET_WM_STATE, a._NET_WM_STATE_FULLSCREEN,
+        ];
+        self.set32(self.root, a._NET_SUPPORTED, AtomEnum::ATOM, &supported)?;
+        self.set32(self.root, a._NET_NUMBER_OF_DESKTOPS, AtomEnum::CARDINAL, &[self.model.workspaces().into()])?;
+        self.conn.change_property8(PropMode::REPLACE, self.check, a._NET_WM_NAME, a.UTF8_STRING, b"ZuiWM")?;
+        self.set32(self.check, a._NET_SUPPORTING_WM_CHECK, AtomEnum::WINDOW, &[self.check])?;
+        self.publish()?;
+        // Last: clients and tests treat this as "ready".
+        self.set32(self.root, a._NET_SUPPORTING_WM_CHECK, AtomEnum::WINDOW, &[self.check])?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Runs until the X connection is lost. Anything else is logged and survived.
+    pub fn run(&mut self) -> anyhow::Result<()> {
+        loop {
+            self.conn.flush()?;
+            let event = self.conn.wait_for_event().context("lost the X server")?;
+            match self.handle(event) {
+                Ok(()) => {}
+                Err(ReplyError::ConnectionError(e)) => return Err(e).context("lost the X server"),
+                // Usually a window that vanished while we were working on it.
+                Err(e) => eprintln!("zuiwm: {e}"),
+            }
+        }
+    }
+
+    fn handle(&mut self, event: Event) -> Res {
+        match event {
+            Event::MapRequest(e) => self.manage(e.window),
+            Event::ConfigureRequest(e) => self.configure_request(e),
+            Event::DestroyNotify(e) => self.unmanage(e.window),
+            Event::UnmapNotify(e) => {
+                if let Some(n) = self.ignore_unmap.get_mut(&e.window).filter(|n| **n > 0) {
+                    *n -= 1;
+                    Ok(())
+                } else {
+                    self.unmanage(e.window)
+                }
+            }
+            Event::PropertyNotify(e) if self.model.get(e.window).is_some() => {
+                if e.atom == self.atoms._NET_WM_NAME || e.atom == u32::from(AtomEnum::WM_NAME) {
+                    let title = props::title(&self.conn, &self.atoms, e.window);
+                    self.model.set_title(e.window, &title);
+                }
+                Ok(())
+            }
+            Event::ButtonPress(e) => {
+                if self.model.get(e.event).is_some() {
+                    self.model.focus(e.event);
+                    self.apply()?;
+                }
+                self.conn.allow_events(Allow::REPLAY_POINTER, e.time)?;
+                Ok(())
+            }
+            Event::ClientMessage(e) => self.client_message(e),
+            Event::Error(e) => {
+                eprintln!("zuiwm: X error {:?} from {:?}", e.error_kind, e.request_name);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn manage(&mut self, win: Window) -> Res {
+        if self.model.get(win).is_some() {
+            self.model.focus(win);
+            return self.apply();
+        }
+        let attrs = self.conn.get_window_attributes(win)?.reply()?;
+        if attrs.override_redirect {
+            return Ok(());
+        }
+        let g = self.conn.get_geometry(win)?.reply()?;
+        let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        self.conn.change_window_attributes(win, &aux)?.check()?;
+        self.conn.change_save_set(SetMode::INSERT, win)?;
+        self.conn.grab_button(false, win, EventMask::BUTTON_PRESS, GrabMode::SYNC, GrabMode::ASYNC, NONE, NONE, ButtonIndex::M1, ModMask::ANY)?;
+        let title = props::title(&self.conn, &self.atoms, win);
+        let rect = Rect { x: g.x.into(), y: g.y.into(), w: g.width.into(), h: g.height.into() };
+        self.model.add(win, rect, &title);
+        self.apply()
+    }
+
+    fn unmanage(&mut self, win: Window) -> Res {
+        if self.model.get(win).is_none() {
+            return Ok(());
+        }
+        self.model.remove(win);
+        self.mapped.remove(&win);
+        self.ignore_unmap.remove(&win);
+        self.apply()
+    }
+
+    fn configure_request(&mut self, e: ConfigureRequestEvent) -> Res {
+        let Some(c) = self.model.get(e.window) else {
+            self.conn.configure_window(e.window, &ConfigureWindowAux::from_configure_request(&e))?;
+            return Ok(());
+        };
+        if !c.fullscreen && !c.maximized {
+            let mut r = c.rect;
+            let m = e.value_mask;
+            if m.contains(ConfigWindow::X) { r.x = e.x.into() }
+            if m.contains(ConfigWindow::Y) { r.y = e.y.into() }
+            if m.contains(ConfigWindow::WIDTH) { r.w = e.width.into() }
+            if m.contains(ConfigWindow::HEIGHT) { r.h = e.height.into() }
+            self.model.set_rect(e.window, r);
+        }
+        self.apply()
+    }
+
+    fn client_message(&mut self, e: ClientMessageEvent) -> Res {
+        let data = e.data.as_data32();
+        if e.type_ == self.atoms._NET_CURRENT_DESKTOP {
+            self.model.switch(u8::try_from(data[0]).unwrap_or(u8::MAX));
+        } else if self.model.get(e.window).is_none() {
+            return Ok(());
+        } else if e.type_ == self.atoms._NET_ACTIVE_WINDOW {
+            self.model.focus(e.window);
+        } else if e.type_ == self.atoms._NET_WM_DESKTOP {
+            self.model.send_to(e.window, u8::try_from(data[0]).unwrap_or(u8::MAX));
+        } else if e.type_ == self.atoms._NET_CLOSE_WINDOW {
+            return self.close(e.window);
+        } else if e.type_ == self.atoms._NET_WM_STATE && data[1..3].contains(&self.atoms._NET_WM_STATE_FULLSCREEN) {
+            let now = self.model.get(e.window).is_some_and(|c| c.fullscreen);
+            self.model.set_fullscreen(e.window, match data[0] { 0 => false, 1 => true, _ => !now });
+        } else {
+            return Ok(());
+        }
+        self.apply()
+    }
+
+    /// Asks politely when the client supports it, otherwise disconnects it.
+    pub fn close(&self, win: Window) -> Res {
+        let a = &self.atoms;
+        if props::atoms32(&self.conn, win, a.WM_PROTOCOLS).contains(&a.WM_DELETE_WINDOW) {
+            let msg = ClientMessageEvent::new(32, win, a.WM_PROTOCOLS, [a.WM_DELETE_WINDOW, CURRENT_TIME, 0, 0, 0]);
+            self.conn.send_event(false, win, EventMask::NO_EVENT, msg)?;
+        } else {
+            self.conn.kill_client(win)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the screen match the model. One vanished window must not stop the rest.
+    fn apply(&mut self) -> Res {
+        let visible = self.model.visible();
+        let focused = self.model.focused();
+        for id in self.model.ids().collect::<Vec<_>>() {
+            let Some(c) = self.model.get(id) else { continue };
+            let (r, ws, full) = (c.rect, c.workspace, c.fullscreen);
+            let show = visible.contains(&id);
+            if show {
+                let aux = ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w).height(r.h).border_width(0);
+                self.conn.configure_window(id, &aux)?;
+                if self.mapped.insert(id) {
+                    self.conn.map_window(id)?;
+                }
+            } else if self.mapped.remove(&id) {
+                *self.ignore_unmap.entry(id).or_default() += 1;
+                self.conn.unmap_window(id)?;
+            }
+            self.set32(id, self.atoms.WM_STATE, self.atoms.WM_STATE, &[if show { 1 } else { 3 }, NONE])?;
+            self.set32(id, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[ws.into()])?;
+            let state: &[u32] = if full { &[self.atoms._NET_WM_STATE_FULLSCREEN] } else { &[] };
+            self.set32(id, self.atoms._NET_WM_STATE, AtomEnum::ATOM, state)?;
+        }
+        match focused {
+            Some(id) => {
+                self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+                self.conn.set_input_focus(InputFocus::POINTER_ROOT, id, CURRENT_TIME)?;
+            }
+            None => {
+                self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.root, CURRENT_TIME)?;
+            }
+        }
+        self.publish()
+    }
+
+    fn publish(&self) -> Res {
+        let a = &self.atoms;
+        let ids: Vec<u32> = self.model.ids().collect();
+        self.set32(self.root, a._NET_CLIENT_LIST, AtomEnum::WINDOW, &ids)?;
+        self.set32(self.root, a._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, &[self.model.focused().unwrap_or(NONE)])?;
+        self.set32(self.root, a._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, &[self.model.current().into()])
+    }
+
+    fn set32(&self, win: Window, prop: Atom, kind: impl Into<Atom>, data: &[u32]) -> Res {
+        self.conn.change_property32(PropMode::REPLACE, win, prop, kind, data)?;
+        Ok(())
+    }
+}

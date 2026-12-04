@@ -1,0 +1,28 @@
+#!/bin/sh
+# Starts a ZuiWM session from a text console.
+set -eu
+
+die() {
+    echo "startzui: $*" >&2
+    exit 1
+}
+
+need() {
+    command -v "$1" || die "$1 is not installed or not in PATH"
+}
+
+[ -z "${DISPLAY:-}" ] || die "a graphical session is already running (DISPLAY=$DISPLAY)"
+
+need xinit >/dev/null
+# xinit only treats its client as a program if given as a path.
+dbus=$(need dbus-run-session)
+zuiwm=$(need zuiwm)
+
+state=${XDG_STATE_HOME:-$HOME/.local/state}/zuiwm
+log=$state/session.log
+mkdir -p "$state"
+[ ! -f "$log" ] || mv -f "$log" "$log.old"
+echo "startzui: logging to $log"
+
+# The "--" ends the client command; what follows goes to the X server.
+exec xinit "$dbus" "$zuiwm" --supervise -- ${XDG_VTNR:+"vt$XDG_VTNR"} >"$log" 2>&1

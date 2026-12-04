@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=ZuiWM
+Comment=Light, modern, minimalist window manager
+Exec=zuiwm --supervise
+TryExec=zuiwm
+DesktopNames=ZuiWM
