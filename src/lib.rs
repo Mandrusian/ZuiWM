@@ -5,3 +5,4 @@ pub mod apps;
 pub mod supervisor;
 pub mod x;
 pub mod ui;
+pub mod keys;

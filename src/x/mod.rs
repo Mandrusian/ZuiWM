@@ -1,5 +1,6 @@
 //! The window manager proper: turns X events into model changes and back.
 pub mod frame;
+mod input;
 pub mod props;
 
 use crate::config::Config;
@@ -39,6 +40,11 @@ pub struct Wm {
     palette: Palette,
     font: Option<fontdue::Font>,
     gc: Gcontext,
+    config: Config,
+    keys: HashMap<(u16, u8), crate::keys::Action>,
+    super_code: u8,
+    super_tap: bool,
+    quit: bool,
 }
 
 impl Wm {
@@ -58,7 +64,8 @@ impl Wm {
         conn.create_gc(gc, root, &CreateGCAux::new().graphics_exposures(0))?;
         let font = text::find_font(&config.font).map_err(|e| eprintln!("zuiwm: {e}")).ok();
         let palette = Palette::for_theme(config.theme);
-        let wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc };
+        let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false };
+        wm.grab_keys()?;
         wm.announce()?;
         Ok(wm)
     }
@@ -83,7 +90,7 @@ impl Wm {
 
     /// Runs until the X connection is lost. Anything else is logged and survived.
     pub fn run(&mut self) -> anyhow::Result<()> {
-        loop {
+        while !self.quit {
             self.conn.flush()?;
             let event = self.conn.wait_for_event().context("lost the X server")?;
             match self.handle(event) {
@@ -93,6 +100,7 @@ impl Wm {
                 Err(e) => eprintln!("zuiwm: {e}"),
             }
         }
+        Ok(())
     }
 
     fn handle(&mut self, event: Event) -> Res {
@@ -107,6 +115,9 @@ impl Wm {
                 None => Ok(()),
             },
             Event::MotionNotify(e) => self.motion(e),
+            Event::KeyPress(e) => self.key_press(e),
+            Event::KeyRelease(e) => self.key_release(e),
+            Event::MappingNotify(_) => self.grab_keys(),
             Event::ButtonRelease(_) => {
                 self.drag = None;
                 Ok(())
@@ -119,7 +130,10 @@ impl Wm {
                 }
                 Ok(())
             }
-            Event::ButtonPress(e) => self.button_press(e),
+            Event::ButtonPress(e) => {
+                self.super_tap = false;
+                self.button_press(e)
+            }
             Event::ClientMessage(e) => self.client_message(e),
             Event::Error(e) => {
                 eprintln!("zuiwm: X error {:?} from {:?}", e.error_kind, e.request_name);

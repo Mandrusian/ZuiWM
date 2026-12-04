@@ -78,6 +78,14 @@ impl Model {
         }
     }
 
+    /// Focuses the visible window that has waited longest.
+    pub fn cycle(&mut self) {
+        let oldest = self.history.iter().copied().find(|id| self.get(*id).is_some_and(|c| self.shown(c)));
+        if let Some(id) = oldest {
+            self.focus(id);
+        }
+    }
+
     pub fn visible(&self) -> Vec<WinId> {
         self.clients.iter().filter(|(_, c)| self.shown(c)).map(|(i, _)| *i).collect()
     }
@@ -247,6 +255,13 @@ mod tests {
         assert_eq!(m.get(1).unwrap().rect, SCREEN);
         m.set_fullscreen(1, false);
         assert_eq!(m.get(1).unwrap().rect, r());
+    }
+    #[test]
+    fn cycle_visits_every_window() {
+        let mut m = model();
+        for i in 1..=3 { m.add(i, r(), "a"); }
+        let seen: Vec<_> = (0..3).map(|_| { m.cycle(); m.focused().unwrap() }).collect();
+        assert_eq!(seen, vec![1, 2, 3]);
     }
     #[test]
     fn invalid_workspace_ignored() {

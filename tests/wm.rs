@@ -102,3 +102,29 @@ fn dragging_titlebar_moves_window_and_withdraw_releases_it() {
     s.conn.flush().unwrap();
     wait(|| !s.managed(w) && frame_of(&s, w) == s.root);
 }
+
+fn keycode(s: &Session, sym: u32) -> u8 {
+    let min = s.conn.setup().min_keycode;
+    let m = s.conn.get_keyboard_mapping(min, s.conn.setup().max_keycode - min + 1).unwrap().reply().unwrap();
+    let i = m.keysyms.chunks(m.keysyms_per_keycode as usize).position(|k| k[0] == sym).unwrap();
+    min + i as u8
+}
+
+#[test]
+fn grabs_work_with_numlock_on() {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let s = Session::start();
+    let key = |kind, sym| { s.conn.xtest_fake_input(kind, keycode(&s, sym), 0, s.root, 0, 0, 0).unwrap(); };
+    let (num, sup, two) = (0xff7f, 0xffeb, 0x32);
+    key(KEY_PRESS_EVENT, num);
+    key(KEY_RELEASE_EVENT, num);
+    key(KEY_PRESS_EVENT, sup);
+    key(KEY_PRESS_EVENT, two);
+    key(KEY_RELEASE_EVENT, two);
+    key(KEY_RELEASE_EVENT, sup);
+    s.conn.flush().unwrap();
+    wait(|| s.cardinals(s.root, "_NET_CURRENT_DESKTOP") == [1]);
+    key(KEY_PRESS_EVENT, num);
+    key(KEY_RELEASE_EVENT, num);
+    s.conn.flush().unwrap();
+}
