@@ -2,6 +2,7 @@ mod common;
 use common::*;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
+use x11rb::wrapper::ConnectionExt as _;
 
 #[test]
 fn mapped_window_listed_and_focused() {
@@ -46,4 +47,58 @@ fn second_wm_refuses() {
     let out = spawn_wm().wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("another window manager is running"));
+}
+
+fn frame_of(s: &Session, w: Window) -> Window {
+    s.conn.query_tree(w).unwrap().reply().unwrap().parent
+}
+
+#[test]
+fn framed_window_has_32px_titlebar() {
+    let s = Session::start();
+    let w = s.mapped();
+    wait(|| frame_of(&s, w) != s.root);
+    let f = s.conn.get_geometry(frame_of(&s, w)).unwrap().reply().unwrap();
+    let c = s.conn.get_geometry(w).unwrap().reply().unwrap();
+    assert_eq!((c.x, c.y, c.width, c.height), (0, 32, 300, 200));
+    assert_eq!((f.width, f.height), (300, 232));
+}
+
+#[test]
+fn close_button_sends_delete() {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::protocol::Event;
+    let s = Session::start();
+    let w = s.create();
+    let (protocols, delete) = (s.atom("WM_PROTOCOLS"), s.atom("WM_DELETE_WINDOW"));
+    s.conn.change_property32(PropMode::REPLACE, w, protocols, AtomEnum::ATOM, &[delete]).unwrap();
+    s.map(w);
+    wait(|| s.managed(w) && frame_of(&s, w) != s.root);
+    let f = s.conn.get_geometry(frame_of(&s, w)).unwrap().reply().unwrap();
+    let (x, y) = (f.x + f.width as i16 - 16, f.y + 16);
+    s.conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, s.root, x, y, 0).unwrap();
+    s.conn.xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, s.root, 0, 0, 0).unwrap();
+    s.conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, s.root, 0, 0, 0).unwrap();
+    s.conn.flush().unwrap();
+    wait(|| matches!(s.conn.poll_for_event().unwrap(), Some(Event::ClientMessage(m)) if m.data.as_data32()[0] == delete));
+}
+
+#[test]
+fn dragging_titlebar_moves_window_and_withdraw_releases_it() {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let s = Session::start();
+    let w = s.mapped();
+    wait(|| frame_of(&s, w) != s.root);
+    let frame = frame_of(&s, w);
+    let f = s.conn.get_geometry(frame).unwrap().reply().unwrap();
+    let fake = |kind, detail, x, y| { s.conn.xtest_fake_input(kind, detail, 0, s.root, x, y, 0).unwrap(); };
+    fake(MOTION_NOTIFY_EVENT, 0, f.x + 20, f.y + 10);
+    fake(BUTTON_PRESS_EVENT, 1, 0, 0);
+    fake(MOTION_NOTIFY_EVENT, 0, f.x + 120, f.y + 60);
+    fake(BUTTON_RELEASE_EVENT, 1, 0, 0);
+    s.conn.flush().unwrap();
+    wait(|| { let g = s.conn.get_geometry(frame).unwrap().reply().unwrap(); (g.x, g.y) == (f.x + 100, f.y + 50) });
+    s.conn.unmap_window(w).unwrap();
+    s.conn.flush().unwrap();
+    wait(|| !s.managed(w) && frame_of(&s, w) == s.root);
 }

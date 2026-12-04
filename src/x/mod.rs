@@ -1,12 +1,15 @@
 //! The window manager proper: turns X events into model changes and back.
+pub mod frame;
 pub mod props;
 
 use crate::config::Config;
 use crate::model::{Model, Rect, WinId};
+use crate::ui::{text, theme::Palette};
+use frame::TITLE_H;
 use anyhow::{anyhow, Context};
 use std::collections::{HashMap, HashSet};
 use x11rb::connection::Connection;
-use x11rb::errors::ReplyError;
+use x11rb::errors::ReplyOrIdError;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -22,7 +25,7 @@ x11rb::atom_manager! {
     }
 }
 
-type Res = Result<(), ReplyError>;
+type Res = Result<(), ReplyOrIdError>;
 
 pub struct Wm {
     conn: RustConnection,
@@ -31,8 +34,11 @@ pub struct Wm {
     check: Window,
     model: Model,
     mapped: HashSet<WinId>,
-    /// UnmapNotify events we caused ourselves and must not treat as withdrawal.
-    ignore_unmap: HashMap<WinId, u32>,
+    frames: HashMap<WinId, Window>,
+    drag: Option<frame::Drag>,
+    palette: Palette,
+    font: Option<fontdue::Font>,
+    gc: Gcontext,
 }
 
 impl Wm {
@@ -48,7 +54,11 @@ impl Wm {
         let check = conn.generate_id()?;
         conn.create_window(0, check, root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?;
         let model = Model::new(config.workspaces, vec![screen_rect]);
-        let wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), ignore_unmap: HashMap::new() };
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, root, &CreateGCAux::new().graphics_exposures(0))?;
+        let font = text::find_font(&config.font).map_err(|e| eprintln!("zuiwm: {e}")).ok();
+        let palette = Palette::for_theme(config.theme);
+        let wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc };
         wm.announce()?;
         Ok(wm)
     }
@@ -78,7 +88,7 @@ impl Wm {
             let event = self.conn.wait_for_event().context("lost the X server")?;
             match self.handle(event) {
                 Ok(()) => {}
-                Err(ReplyError::ConnectionError(e)) => return Err(e).context("lost the X server"),
+                Err(ReplyOrIdError::ConnectionError(e)) => return Err(e).context("lost the X server"),
                 // Usually a window that vanished while we were working on it.
                 Err(e) => eprintln!("zuiwm: {e}"),
             }
@@ -89,30 +99,27 @@ impl Wm {
         match event {
             Event::MapRequest(e) => self.manage(e.window),
             Event::ConfigureRequest(e) => self.configure_request(e),
-            Event::DestroyNotify(e) => self.unmanage(e.window),
-            Event::UnmapNotify(e) => {
-                if let Some(n) = self.ignore_unmap.get_mut(&e.window).filter(|n| **n > 0) {
-                    *n -= 1;
-                    Ok(())
-                } else {
-                    self.unmanage(e.window)
-                }
+            Event::DestroyNotify(e) => self.unmanage(e.window, false),
+            // Reported by the frame. We only ever unmap frames, so this is a withdrawal.
+            Event::UnmapNotify(e) => self.unmanage(e.window, true),
+            Event::Expose(e) if e.count == 0 => match self.client_of_frame(e.window) {
+                Some(win) => self.draw(win),
+                None => Ok(()),
+            },
+            Event::MotionNotify(e) => self.motion(e),
+            Event::ButtonRelease(_) => {
+                self.drag = None;
+                Ok(())
             }
             Event::PropertyNotify(e) if self.model.get(e.window).is_some() => {
                 if e.atom == self.atoms._NET_WM_NAME || e.atom == u32::from(AtomEnum::WM_NAME) {
                     let title = props::title(&self.conn, &self.atoms, e.window);
                     self.model.set_title(e.window, &title);
+                    self.draw(e.window)?;
                 }
                 Ok(())
             }
-            Event::ButtonPress(e) => {
-                if self.model.get(e.event).is_some() {
-                    self.model.focus(e.event);
-                    self.apply()?;
-                }
-                self.conn.allow_events(Allow::REPLAY_POINTER, e.time)?;
-                Ok(())
-            }
+            Event::ButtonPress(e) => self.button_press(e),
             Event::ClientMessage(e) => self.client_message(e),
             Event::Error(e) => {
                 eprintln!("zuiwm: X error {:?} from {:?}", e.error_kind, e.request_name);
@@ -134,21 +141,24 @@ impl Wm {
         let g = self.conn.get_geometry(win)?.reply()?;
         let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
         self.conn.change_window_attributes(win, &aux)?.check()?;
-        self.conn.change_save_set(SetMode::INSERT, win)?;
-        self.conn.grab_button(false, win, EventMask::BUTTON_PRESS, GrabMode::SYNC, GrabMode::ASYNC, NONE, NONE, ButtonIndex::M1, ModMask::ANY)?;
         let title = props::title(&self.conn, &self.atoms, win);
-        let rect = Rect { x: g.x.into(), y: g.y.into(), w: g.width.into(), h: g.height.into() };
+        let rect = Rect { x: g.x.into(), y: g.y.into(), w: g.width.into(), h: u32::from(g.height) + TITLE_H };
         self.model.add(win, rect, &title);
+        let rect = self.model.get(win).map_or(rect, |c| c.rect);
+        self.frame_client(win, rect)?;
         self.apply()
     }
 
-    fn unmanage(&mut self, win: Window) -> Res {
+    fn unmanage(&mut self, win: Window, alive: bool) -> Res {
         if self.model.get(win).is_none() {
             return Ok(());
         }
+        self.unframe(win, alive)?;
         self.model.remove(win);
         self.mapped.remove(&win);
-        self.ignore_unmap.remove(&win);
+        if self.drag.is_some_and(|d| d.win == win) {
+            self.drag = None;
+        }
         self.apply()
     }
 
@@ -163,7 +173,7 @@ impl Wm {
             if m.contains(ConfigWindow::X) { r.x = e.x.into() }
             if m.contains(ConfigWindow::Y) { r.y = e.y.into() }
             if m.contains(ConfigWindow::WIDTH) { r.w = e.width.into() }
-            if m.contains(ConfigWindow::HEIGHT) { r.h = e.height.into() }
+            if m.contains(ConfigWindow::HEIGHT) { r.h = u32::from(e.height) + TITLE_H }
             self.model.set_rect(e.window, r);
         }
         self.apply()
@@ -208,17 +218,16 @@ impl Wm {
         let focused = self.model.focused();
         for id in self.model.ids().collect::<Vec<_>>() {
             let Some(c) = self.model.get(id) else { continue };
-            let (r, ws, full) = (c.rect, c.workspace, c.fullscreen);
+            let (ws, full) = (c.workspace, c.fullscreen);
             let show = visible.contains(&id);
+            let Some(&frame) = self.frames.get(&id) else { continue };
             if show {
-                let aux = ConfigureWindowAux::new().x(r.x).y(r.y).width(r.w).height(r.h).border_width(0);
-                self.conn.configure_window(id, &aux)?;
+                self.place(id)?;
                 if self.mapped.insert(id) {
-                    self.conn.map_window(id)?;
+                    self.conn.map_window(frame)?;
                 }
             } else if self.mapped.remove(&id) {
-                *self.ignore_unmap.entry(id).or_default() += 1;
-                self.conn.unmap_window(id)?;
+                self.conn.unmap_window(frame)?;
             }
             self.set32(id, self.atoms.WM_STATE, self.atoms.WM_STATE, &[if show { 1 } else { 3 }, NONE])?;
             self.set32(id, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[ws.into()])?;
@@ -227,7 +236,9 @@ impl Wm {
         }
         match focused {
             Some(id) => {
-                self.conn.configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+                if let Some(&frame) = self.frames.get(&id) {
+                    self.conn.configure_window(frame, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+                }
                 self.conn.set_input_focus(InputFocus::POINTER_ROOT, id, CURRENT_TIME)?;
             }
             None => {

@@ -7,7 +7,9 @@ description = "A light, modern, minimalist X11 window manager"
 
 [dependencies]
 anyhow = "1"
+fontdue = "0.9.5"
 serde = { version = "1", features = ["derive"] }
+tiny-skia = "0.12.0"
 toml = "0.8"
 x11rb = { version = "0.13", features = ["randr", "shape"] }
 
@@ -15,3 +17,6 @@ x11rb = { version = "0.13", features = ["randr", "shape"] }
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
