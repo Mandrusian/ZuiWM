@@ -1,4 +1,5 @@
 //! Software drawing: a pixmap we paint into and then copy to an X drawable.
+pub mod icon;
 pub mod text;
 pub mod theme;
 
@@ -63,6 +64,18 @@ impl Canvas {
         if let Some(path) = p.finish() {
             let stroke = Stroke { width: 1.5, ..Stroke::default() };
             self.pixmap.stroke_path(&path, &paint(color), &stroke, Transform::identity(), None);
+        }
+    }
+
+    /// Composites an icon with its top left at `(x, y)`.
+    pub fn image(&mut self, x: i32, y: i32, img: &resvg::tiny_skia::Pixmap) {
+        let (w, h) = (img.width() as i32, img.height() as i32);
+        for (i, p) in img.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 0) {
+            let c = p.demultiply();
+            let (px, py) = (x + i as i32 % w, y + i as i32 / w);
+            if py < y + h {
+                self.blend(px, py, Color(c.red(), c.green(), c.blue()), c.alpha());
+            }
         }
     }
 

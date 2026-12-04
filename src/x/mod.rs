@@ -3,6 +3,7 @@ pub mod frame;
 mod input;
 pub mod props;
 pub mod randr;
+mod shell;
 
 use crate::config::Config;
 use crate::model::{Model, Rect, WinId};
@@ -23,7 +24,7 @@ x11rb::atom_manager! {
         UTF8_STRING, WM_PROTOCOLS, WM_DELETE_WINDOW, WM_STATE,
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK, _NET_WM_NAME, _NET_CLIENT_LIST,
         _NET_ACTIVE_WINDOW, _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP,
-        _NET_WM_DESKTOP, _NET_CLOSE_WINDOW, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN,
+        _NET_WM_DESKTOP, _NET_CLOSE_WINDOW, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, _ZUI_WAKE,
     }
 }
 
@@ -46,6 +47,8 @@ pub struct Wm {
     super_code: u8,
     super_tap: bool,
     quit: bool,
+    panel: Window,
+    menu: Option<shell::OpenMenu>,
 }
 
 impl Wm {
@@ -64,8 +67,12 @@ impl Wm {
         conn.create_gc(gc, root, &CreateGCAux::new().graphics_exposures(0))?;
         let font = text::find_font(&config.font).map_err(|e| eprintln!("zuiwm: {e}")).ok();
         let palette = Palette::for_theme(config.theme);
-        let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false };
+        let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false, panel: NONE, menu: None };
+        wm.panel = wm.create_popup(wm.panel_rect(), EventMask::BUTTON_PRESS)?;
+        wm.conn.map_window(wm.panel)?;
         wm.grab_keys()?;
+        shell::start_clock(wm.check, wm.atoms._ZUI_WAKE);
+        wm.refresh_panel()?;
         wm.announce()?;
         Ok(wm)
     }
@@ -110,11 +117,14 @@ impl Wm {
             Event::DestroyNotify(e) => self.unmanage(e.window, false),
             // Reported by the frame. We only ever unmap frames, so this is a withdrawal.
             Event::UnmapNotify(e) => self.unmanage(e.window, true),
+            Event::Expose(e) if e.window == self.panel => self.draw_panel(),
+            Event::Expose(e) if self.menu.as_ref().is_some_and(|m| m.win == e.window) => self.draw_menu(),
             Event::Expose(e) if e.count == 0 => match self.client_of_frame(e.window) {
                 Some(win) => self.draw(win),
                 None => Ok(()),
             },
             Event::MotionNotify(e) => self.motion(e),
+            Event::KeyPress(e) if self.menu.is_some() => self.menu_key(e),
             Event::KeyPress(e) => self.key_press(e),
             Event::KeyRelease(e) => self.key_release(e),
             Event::MappingNotify(_) => self.grab_keys(),
@@ -131,13 +141,21 @@ impl Wm {
                     let title = props::title(&self.conn, &self.atoms, e.window);
                     self.model.set_title(e.window, &title);
                     self.draw(e.window)?;
+                    self.draw_panel()?;
                 }
                 Ok(())
             }
             Event::ButtonPress(e) => {
                 self.super_tap = false;
-                self.button_press(e)
+                if self.menu.is_some() {
+                    self.menu_click(e.event_x, e.event_y)
+                } else if e.event == self.panel {
+                    self.panel_click(e.event_x)
+                } else {
+                    self.button_press(e)
+                }
             }
+            Event::ClientMessage(e) if e.type_ == self.atoms._ZUI_WAKE => self.draw_panel(),
             Event::ClientMessage(e) => self.client_message(e),
             Event::Error(e) => {
                 eprintln!("zuiwm: X error {:?} from {:?}", e.error_kind, e.request_name);
@@ -263,6 +281,7 @@ impl Wm {
                 self.conn.set_input_focus(InputFocus::POINTER_ROOT, self.root, CURRENT_TIME)?;
             }
         }
+        self.refresh_panel()?;
         self.publish()
     }
 

@@ -14,14 +14,28 @@ pub struct Session {
 }
 
 pub fn spawn_wm() -> Child {
-    Command::new(env!("CARGO_BIN_EXE_zuiwm")).env("XDG_CONFIG_HOME", "/nonexistent").stderr(Stdio::piped()).spawn().unwrap()
+    spawn_with(std::path::Path::new("/nonexistent"))
+}
+
+pub fn spawn_with(config_home: &std::path::Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_zuiwm")).env("XDG_CONFIG_HOME", config_home).stderr(Stdio::null()).spawn().unwrap()
 }
 
 impl Session {
     pub fn start() -> Self {
+        Self::start_with(std::path::Path::new("/nonexistent"))
+    }
+    pub fn start_with(config_home: &std::path::Path) -> Self {
         let (conn, screen) = x11rb::connect(None).expect("tests need an X server; use dev/test.sh");
         let root = conn.setup().roots[screen].root;
-        let s = Session { conn, root, wm: spawn_wm() };
+        // The X server outlives each test: forget what the previous window manager published,
+        // or a stale "ready" mark can point at the new one's reused window id.
+        for prop in ["_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST", "_NET_CURRENT_DESKTOP", "_NET_ACTIVE_WINDOW"] {
+            let atom = conn.intern_atom(false, prop.as_bytes()).unwrap().reply().unwrap().atom;
+            conn.delete_property(root, atom).unwrap();
+        }
+        conn.sync().unwrap();
+        let s = Session { conn, root, wm: spawn_with(config_home) };
         s.wait_ready();
         s
     }

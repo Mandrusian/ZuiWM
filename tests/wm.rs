@@ -44,7 +44,7 @@ fn non_utf8_title_survives() {
 #[test]
 fn second_wm_refuses() {
     let _s = Session::start();
-    let out = spawn_wm().wait_with_output().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zuiwm")).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("another window manager is running"));
 }
@@ -127,4 +127,30 @@ fn grabs_work_with_numlock_on() {
     key(KEY_PRESS_EVENT, num);
     key(KEY_RELEASE_EVENT, num);
     s.conn.flush().unwrap();
+}
+
+#[test]
+fn panel_workspace_button_switches() {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let s = Session::start();
+    // Second workspace button: after the 48 px menu button and one 32 px button, panel 40 px at the bottom.
+    s.conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, s.root, 48 + 32 + 16, 700, 0).unwrap();
+    s.conn.xtest_fake_input(BUTTON_PRESS_EVENT, 1, 0, s.root, 0, 0, 0).unwrap();
+    s.conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 1, 0, s.root, 0, 0, 0).unwrap();
+    s.conn.flush().unwrap();
+    wait(|| s.cardinals(s.root, "_NET_CURRENT_DESKTOP") == [1]);
+}
+
+#[test]
+fn failed_launch_keeps_wm_running() {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let dir = std::env::temp_dir().join(format!("zui-home-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("zuiwm")).unwrap();
+    std::fs::write(dir.join("zuiwm/config.toml"), "terminal = \"/nonexistent/term\"").unwrap();
+    let mut s = Session::start_with(&dir);
+    for (kind, sym) in [(KEY_PRESS_EVENT, 0xffeb), (KEY_PRESS_EVENT, 0xff0d), (KEY_RELEASE_EVENT, 0xff0d), (KEY_RELEASE_EVENT, 0xffeb)] {
+        s.conn.xtest_fake_input(kind, keycode(&s, sym), 0, s.root, 0, 0, 0).unwrap();
+    }
+    s.mapped();
+    assert!(s.wm.try_wait().unwrap().is_none());
 }

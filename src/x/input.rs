@@ -57,7 +57,7 @@ impl Wm {
         let focused = self.model.focused();
         match (action, focused) {
             (Action::Terminal, _) => self.launch(std::slice::from_ref(&self.config.terminal)),
-            (Action::Menu, _) => {}
+            (Action::Menu, _) => return self.toggle_menu(),
             (Action::Quit, _) => self.quit = true,
             (Action::CycleFocus, _) => self.model.cycle(),
             (Action::Workspace(n), _) => self.model.switch(n),
