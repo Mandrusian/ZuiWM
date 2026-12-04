@@ -14,6 +14,7 @@ serde = { version = "1", features = ["derive"] }
 tiny-skia = "0.12.0"
 toml = "0.8"
 x11rb = { version = "0.13", features = ["randr", "shape"] }
+zbus = "5"
 
 [profile.release]
 lto = true

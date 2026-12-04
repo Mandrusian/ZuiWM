@@ -1,9 +1,11 @@
 //! The window manager proper: turns X events into model changes and back.
 pub mod frame;
+mod bus;
 mod input;
 pub mod props;
 pub mod randr;
 mod shell;
+mod xembed;
 
 use crate::config::Config;
 use crate::model::{Model, Rect, WinId};
@@ -24,7 +26,7 @@ x11rb::atom_manager! {
         UTF8_STRING, WM_PROTOCOLS, WM_DELETE_WINDOW, WM_STATE,
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK, _NET_WM_NAME, _NET_CLIENT_LIST,
         _NET_ACTIVE_WINDOW, _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP,
-        _NET_WM_DESKTOP, _NET_CLOSE_WINDOW, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, _ZUI_WAKE,
+        _NET_WM_DESKTOP, _NET_CLOSE_WINDOW, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, _ZUI_WAKE, MANAGER, _NET_SYSTEM_TRAY_OPCODE,
     }
 }
 
@@ -49,6 +51,14 @@ pub struct Wm {
     quit: bool,
     panel: Window,
     menu: Option<shell::OpenMenu>,
+    tray: Vec<shell::TrayIcon>,
+    tray_menu: Option<bus::TrayMenu>,
+    bus: Option<std::sync::mpsc::Sender<crate::tray::BusCmd>>,
+    bus_tx: crate::tray::BusTx,
+    bus_rx: std::sync::mpsc::Receiver<crate::tray::BusMsg>,
+    notes: crate::notify::Queue,
+    popups: Vec<(u32, Window, Rect)>,
+    timers: HashSet<u32>,
 }
 
 impl Wm {
@@ -62,17 +72,24 @@ impl Wm {
         let check = conn.generate_id()?;
         conn.create_window(0, check, root, -1, -1, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new())?;
         randr::watch(&conn, root);
-        let model = Model::new(config.workspaces, randr::outputs(&conn, root));
+        let mut model = Model::new(config.workspaces, randr::outputs(&conn, root));
+        // Read before announcing overwrites it: a restart stays on the same workspace.
+        let previous = props::atoms32(&conn, root, atoms._NET_CURRENT_DESKTOP).first().copied().unwrap_or(0);
+        model.switch(u8::try_from(previous).unwrap_or(0));
         let gc = conn.generate_id()?;
         conn.create_gc(gc, root, &CreateGCAux::new().graphics_exposures(0))?;
         let font = text::find_font(&config.font).map_err(|e| eprintln!("zuiwm: {e}")).ok();
         let palette = Palette::for_theme(config.theme);
-        let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false, panel: NONE, menu: None };
+        let (bus_tx, bus_rx) = bus::channel(check, atoms._ZUI_WAKE);
+        let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false, panel: NONE, menu: None, tray: Vec::new(), tray_menu: None, bus: None, bus_tx, bus_rx, notes: Default::default(), popups: Vec::new(), timers: HashSet::new() };
         wm.panel = wm.create_popup(wm.panel_rect(), EventMask::BUTTON_PRESS)?;
         wm.conn.map_window(wm.panel)?;
         wm.grab_keys()?;
+        wm.claim_tray(screen)?;
         shell::start_clock(wm.check, wm.atoms._ZUI_WAKE);
+        wm.adopt(u8::try_from(previous).unwrap_or(0))?;
         wm.refresh_panel()?;
+        wm.start_bus();
         wm.announce()?;
         Ok(wm)
     }
@@ -114,10 +131,16 @@ impl Wm {
         match event {
             Event::MapRequest(e) => self.manage(e.window),
             Event::ConfigureRequest(e) => self.configure_request(e),
-            Event::DestroyNotify(e) => self.unmanage(e.window, false),
-            // Reported by the frame. We only ever unmap frames, so this is a withdrawal.
-            Event::UnmapNotify(e) => self.unmanage(e.window, true),
+            Event::DestroyNotify(e) => match self.drop_tray_window(e.window)? {
+                true => Ok(()),
+                false => self.unmanage(e.window, false),
+            },
+            // A client unmapped inside its frame (we only ever unmap frames), or a
+            // synthetic withdrawal. Real ones on the root come from reparenting.
+            Event::UnmapNotify(e) if e.event != self.root || e.response_type & 0x80 != 0 => self.unmanage(e.window, true),
             Event::Expose(e) if e.window == self.panel => self.draw_panel(),
+            Event::Expose(e) if self.popups.iter().any(|p| p.1 == e.window) => self.draw_notes(),
+            Event::Expose(e) if self.tray_menu.as_ref().is_some_and(|m| m.win == e.window) => self.draw_tray_menu(),
             Event::Expose(e) if self.menu.as_ref().is_some_and(|m| m.win == e.window) => self.draw_menu(),
             Event::Expose(e) if e.count == 0 => match self.client_of_frame(e.window) {
                 Some(win) => self.draw(win),
@@ -147,15 +170,20 @@ impl Wm {
             }
             Event::ButtonPress(e) => {
                 self.super_tap = false;
-                if self.menu.is_some() {
+                if self.tray_menu.is_some() {
+                    self.tray_menu_click(e.event_x, e.event_y)
+                } else if self.menu.is_some() {
                     self.menu_click(e.event_x, e.event_y)
+                } else if self.note_click(e.event)? {
+                    Ok(())
                 } else if e.event == self.panel {
-                    self.panel_click(e.event_x)
+                    self.panel_click(e.event_x, e.detail)
                 } else {
                     self.button_press(e)
                 }
             }
-            Event::ClientMessage(e) if e.type_ == self.atoms._ZUI_WAKE => self.draw_panel(),
+            Event::ClientMessage(e) if e.type_ == self.atoms._ZUI_WAKE => self.drain_bus(),
+            Event::ClientMessage(e) if e.type_ == self.atoms._NET_SYSTEM_TRAY_OPCODE => self.tray_message(e),
             Event::ClientMessage(e) => self.client_message(e),
             Event::Error(e) => {
                 eprintln!("zuiwm: X error {:?} from {:?}", e.error_kind, e.request_name);
@@ -163,6 +191,28 @@ impl Wm {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Takes over windows that were already there, putting each on its old workspace.
+    fn adopt(&mut self, current: u8) -> Res {
+        let existing = self.conn.query_tree(self.root)?.reply()?.children;
+        for win in existing {
+            let Some(attrs) = self.conn.get_window_attributes(win)?.reply().ok() else { continue };
+            if attrs.override_redirect || attrs.map_state != MapState::VIEWABLE || win == self.panel {
+                continue;
+            }
+            let ws = props::atoms32(&self.conn, win, self.atoms._NET_WM_DESKTOP).first().copied();
+            let y = self.conn.get_geometry(win)?.reply().map_or(0, |g| i32::from(g.y));
+            if let Err(e) = self.take(win, y - TITLE_H as i32) {
+                eprintln!("zuiwm: cannot adopt a window: {e}");
+                continue;
+            }
+            if let Some(ws) = ws.and_then(|w| u8::try_from(w).ok()) {
+                self.model.send_to(win, ws);
+            }
+        }
+        self.model.switch(current);
+        self.apply()
     }
 
     fn manage(&mut self, win: Window) -> Res {
@@ -174,15 +224,21 @@ impl Wm {
         if attrs.override_redirect {
             return Ok(());
         }
+        let y = self.conn.get_geometry(win)?.reply()?.y;
+        self.take(win, y.into())?;
+        self.apply()
+    }
+
+    /// Frames a client and records it, with the frame top at `y`.
+    fn take(&mut self, win: Window, y: i32) -> Res {
         let g = self.conn.get_geometry(win)?.reply()?;
         let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
         self.conn.change_window_attributes(win, &aux)?.check()?;
         let title = props::title(&self.conn, &self.atoms, win);
-        let rect = Rect { x: g.x.into(), y: g.y.into(), w: g.width.into(), h: u32::from(g.height) + TITLE_H };
+        let rect = Rect { x: g.x.into(), y, w: g.width.into(), h: u32::from(g.height) + TITLE_H };
         self.model.add(win, rect, &title);
         let rect = self.model.get(win).map_or(rect, |c| c.rect);
-        self.frame_client(win, rect)?;
-        self.apply()
+        self.frame_client(win, rect)
     }
 
     fn unmanage(&mut self, win: Window, alive: bool) -> Res {

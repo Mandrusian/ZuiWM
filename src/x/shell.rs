@@ -5,6 +5,7 @@ use crate::menu::{Key, Outcome, Search};
 use crate::model::{Rect, PANEL_H};
 use crate::panel::{self, Item};
 use crate::ui::{icon, Canvas};
+use super::xembed::ICON;
 use std::path::PathBuf;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
@@ -15,6 +16,11 @@ const ROW_H: u32 = 36;
 const ROWS: usize = 10;
 /// Search field, rows and the Log out line.
 const MENU_H: u32 = 48 + ROWS as u32 * ROW_H + 44;
+
+pub enum TrayIcon {
+    Window(Window),
+    Item { id: String, icon: Option<resvg::tiny_skia::Pixmap> },
+}
 
 pub struct OpenMenu {
     pub win: Window,
@@ -60,7 +66,7 @@ impl Wm {
     fn panel_items(&self) -> Vec<(Item, Rect)> {
         let m = &self.model;
         let tasks: Vec<_> = m.ids().filter(|id| m.get(*id).is_some_and(|c| c.workspace == m.current())).collect();
-        panel::layout(self.panel_rect().w, m.workspaces(), &tasks, 0)
+        panel::layout(self.panel_rect().w, m.workspaces(), &tasks, self.tray.len())
     }
 
     /// Positions, raises and redraws the panel. Fullscreen windows cover it.
@@ -106,13 +112,30 @@ impl Wm {
                     label(&mut c, &client.title, at, 12, if client.minimized { p.muted } else { p.text });
                 }
                 Item::Clock => label(&mut c, &chrono::Local::now().format("%H:%M").to_string(), at, 16, p.text),
-                Item::Tray(_) => {}
+                Item::Tray(i) => match self.tray.get(i) {
+                    Some(TrayIcon::Item { icon: Some(img), .. }) => c.image(at.x + 4, 10, img),
+                    Some(TrayIcon::Item { icon: None, .. }) => c.fill_round(Rect { x: at.x + 8, y: 14, w: 12, h: 12 }, 6.0, p.muted),
+                    _ => {}
+                },
             }
         }
-        Ok(c.present(&self.conn, self.panel, self.gc)?)
+        c.present(&self.conn, self.panel, self.gc)?;
+        self.place_tray_windows()
     }
 
-    pub(super) fn panel_click(&mut self, x: i16) -> Res {
+    fn place_tray_windows(&self) -> Res {
+        for (item, at) in self.panel_items() {
+            if let Item::Tray(i) = item {
+                if let Some(TrayIcon::Window(w)) = self.tray.get(i) {
+                    let aux = ConfigureWindowAux::new().x(at.x + 4).y(10).width(ICON).height(ICON);
+                    self.conn.configure_window(*w, &aux)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn panel_click(&mut self, x: i16, button: u8) -> Res {
         let x = i32::from(x);
         let hit = self.panel_items().into_iter().find(|(_, r)| x >= r.x && x < r.x + r.w as i32);
         match hit.map(|(i, _)| i) {
@@ -120,6 +143,10 @@ impl Wm {
             Some(Item::Workspace(n)) => self.model.switch(n),
             Some(Item::Task(id)) if self.model.focused() == Some(id) => self.model.minimize(id),
             Some(Item::Task(id)) => self.model.focus(id),
+            Some(Item::Tray(i)) => {
+                self.tray_item_click(i, button, x);
+                return Ok(());
+            }
             _ => return Ok(()),
         }
         self.apply()

@@ -154,3 +154,86 @@ fn failed_launch_keeps_wm_running() {
     s.mapped();
     assert!(s.wm.try_wait().unwrap().is_none());
 }
+
+fn dock(s: &Session) -> Window {
+    let selection = s.atom("_NET_SYSTEM_TRAY_S0");
+    let owner = s.conn.get_selection_owner(selection).unwrap().reply().unwrap().owner;
+    assert_ne!(owner, 0, "no tray");
+    let icon = s.create();
+    let msg = ClientMessageEvent::new(32, owner, s.atom("_NET_SYSTEM_TRAY_OPCODE"), [0, 0, icon, 0, 0]);
+    s.conn.send_event(false, owner, EventMask::NO_EVENT, msg).unwrap();
+    s.conn.flush().unwrap();
+    wait(|| frame_of(s, icon) != s.root && s.conn.get_window_attributes(icon).unwrap().reply().unwrap().map_state == MapState::VIEWABLE && s.conn.get_geometry(icon).unwrap().reply().unwrap().x > 1000);
+    icon
+}
+
+#[test]
+fn xembed_icon_docked() {
+    let s = Session::start();
+    let icon = dock(&s);
+    let panel = s.conn.get_geometry(frame_of(&s, icon)).unwrap().reply().unwrap();
+    assert_eq!((panel.y, panel.height), (680, 40));
+    assert_eq!(s.conn.get_geometry(icon).unwrap().reply().unwrap().width, 20);
+}
+
+#[test]
+fn dead_tray_client_removed() {
+    let s = Session::start();
+    let (a, b) = (dock(&s), dock(&s));
+    let x = |w| s.conn.get_geometry(w).unwrap().reply().unwrap().x;
+    let first = x(a);
+    assert_eq!(x(b), first + 28);
+    s.conn.destroy_window(a).unwrap();
+    s.conn.flush().unwrap();
+    // The tray hugs the clock, so the survivor stays on the right and the gap closes.
+    wait(|| x(b) == first + 28);
+    let c = dock(&s);
+    wait(|| (x(b), x(c)) == (first, first + 28));
+}
+
+#[test]
+fn no_session_bus_still_starts() {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_zuiwm"));
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent").env("XDG_CONFIG_HOME", "/nonexistent");
+    let s = Session::start_command(cmd);
+    s.mapped();
+}
+
+#[test]
+fn restart_readopts_windows_on_same_workspace() {
+    let mut s = Session::start();
+    let (here, there) = (s.mapped(), s.mapped());
+    let msg = ClientMessageEvent::new(32, there, s.atom("_NET_WM_DESKTOP"), [2, 0, 0, 0, 0]);
+    s.conn.send_event(false, s.root, EventMask::SUBSTRUCTURE_REDIRECT, msg).unwrap();
+    s.conn.flush().unwrap();
+    wait(|| s.cardinals(there, "_NET_WM_DESKTOP") == [2]);
+    let before = s.conn.translate_coordinates(here, s.root, 0, 0).unwrap().reply().unwrap();
+    s.restart();
+    wait(|| s.managed(here) && s.managed(there));
+    assert_eq!(s.cardinals(there, "_NET_WM_DESKTOP"), [2]);
+    assert_eq!(s.cardinals(here, "_NET_WM_DESKTOP"), [0]);
+    wait(|| frame_of(&s, here) != s.root);
+    let after = s.conn.translate_coordinates(here, s.root, 0, 0).unwrap().reply().unwrap();
+    assert_eq!((after.dst_x, after.dst_y), (before.dst_x, before.dst_y));
+}
+
+/// Override-redirect windows currently on screen, other than the panel, as (x, y, width).
+fn popups(s: &Session) -> Vec<(i16, i16, u16)> {
+    let kids = s.conn.query_tree(s.root).unwrap().reply().unwrap().children;
+    kids.into_iter()
+        .filter_map(|w| {
+            let a = s.conn.get_window_attributes(w).unwrap().reply().ok()?;
+            let g = s.conn.get_geometry(w).unwrap().reply().ok()?;
+            (a.override_redirect && a.map_state == MapState::VIEWABLE && g.height != 40).then_some((g.x, g.y, g.width))
+        })
+        .collect()
+}
+
+#[test]
+fn broken_config_shows_popup() {
+    let dir = std::env::temp_dir().join(format!("zui-broken-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("zuiwm")).unwrap();
+    std::fs::write(dir.join("zuiwm/config.toml"), "workspaces = [").unwrap();
+    let s = Session::start_with(&dir);
+    wait(|| popups(&s) == [(1280 - 320 - 8, 8, 320)]);
+}

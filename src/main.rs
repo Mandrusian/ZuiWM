@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use std::path::PathBuf;
-use zuiwm::{config, supervisor, x};
+use zuiwm::{config, notify, supervisor, x};
 
 fn config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -20,5 +20,9 @@ fn main() -> anyhow::Result<()> {
         eprintln!("zuiwm: using default settings, {p}");
     }
     let (conn, screen) = x11rb::connect(None)?;
-    x::Wm::new(conn, screen, config)?.run()
+    let mut wm = x::Wm::new(conn, screen, config)?;
+    if let Some(p) = &problem {
+        wm.notify(notify::Note::new(u32::MAX, "Config problem, using defaults", p, 0))?;
+    }
+    wm.run()
 }

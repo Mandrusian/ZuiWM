@@ -13,19 +13,16 @@ pub struct Session {
     pub wm: Child,
 }
 
-pub fn spawn_wm() -> Child {
-    spawn_with(std::path::Path::new("/nonexistent"))
-}
-
-pub fn spawn_with(config_home: &std::path::Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_zuiwm")).env("XDG_CONFIG_HOME", config_home).stderr(Stdio::null()).spawn().unwrap()
-}
-
 impl Session {
     pub fn start() -> Self {
         Self::start_with(std::path::Path::new("/nonexistent"))
     }
     pub fn start_with(config_home: &std::path::Path) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zuiwm"));
+        cmd.env("XDG_CONFIG_HOME", config_home);
+        Self::start_command(cmd)
+    }
+    pub fn start_command(mut cmd: Command) -> Self {
         let (conn, screen) = x11rb::connect(None).expect("tests need an X server; use dev/test.sh");
         let root = conn.setup().roots[screen].root;
         // The X server outlives each test: forget what the previous window manager published,
@@ -35,9 +32,21 @@ impl Session {
             conn.delete_property(root, atom).unwrap();
         }
         conn.sync().unwrap();
-        let s = Session { conn, root, wm: spawn_with(config_home) };
+        let s = Session { conn, root, wm: cmd.stderr(Stdio::null()).spawn().unwrap() };
         s.wait_ready();
         s
+    }
+    /// Kills the window manager the hard way and starts a fresh one.
+    pub fn restart(&mut self) {
+        self.wm.kill().unwrap();
+        self.wm.wait().unwrap();
+        let atom = self.atom("_NET_SUPPORTING_WM_CHECK");
+        // Give the server time to hand the windows back to the root.
+        std::thread::sleep(Duration::from_millis(300));
+        self.conn.delete_property(self.root, atom).unwrap();
+        self.conn.sync().unwrap();
+        self.wm = Command::new(env!("CARGO_BIN_EXE_zuiwm")).env("XDG_CONFIG_HOME", "/nonexistent").stderr(Stdio::null()).spawn().unwrap();
+        self.wait_ready();
     }
     /// Ready once _NET_SUPPORTING_WM_CHECK names a live window.
     pub fn wait_ready(&self) {
