@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct App {
+    /// The desktop file ID without its suffix.
+    pub id: String,
+    /// `StartupWMClass`, to recognise this application's windows.
+    pub class: Option<String>,
     pub name: String,
     pub exec: Vec<String>,
     pub icon: Option<String>,
@@ -37,7 +41,8 @@ fn scan_dir(dir: &Path, prefix: &str, depth: u8, seen: &mut HashSet<String>, app
                 scan_dir(&entry.path(), &format!("{prefix}{name}-"), depth + 1, seen, apps);
             }
         } else if name.ends_with(".desktop") && seen.insert(format!("{prefix}{name}")) {
-            apps.extend(read(&entry.path()).as_deref().and_then(parse));
+            let id = format!("{prefix}{}", name.trim_end_matches(".desktop"));
+            apps.extend(read(&entry.path()).as_deref().and_then(parse).map(|a| App { id, ..a }));
         }
     }
 }
@@ -53,7 +58,7 @@ fn read(path: &Path) -> Option<String> {
 }
 
 fn parse(text: &str) -> Option<App> {
-    let (mut kind, mut name, mut exec, mut icon, mut terminal) = (None, None, None, None, false);
+    let (mut kind, mut name, mut exec, mut icon, mut terminal, mut class) = (None, None, None, None, false, None);
     let mut inside = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -70,6 +75,7 @@ fn parse(text: &str) -> Option<App> {
             "Name" => name = Some(unescape(value)),
             "Exec" => exec = Some(unescape(value)),
             "Icon" => icon = Some(unescape(value)),
+            "StartupWMClass" => class = Some(unescape(value)),
             "Terminal" => terminal = value == "true",
             "NoDisplay" | "Hidden" if value == "true" => return None,
             _ => {}
@@ -79,6 +85,8 @@ fn parse(text: &str) -> Option<App> {
         return None;
     }
     Some(App {
+        id: String::new(),
+        class: class.filter(|c| !c.is_empty()),
         name: name.filter(|n| !n.is_empty())?,
         exec: split_exec(&exec?)?,
         icon: icon.filter(|i| !i.is_empty()),

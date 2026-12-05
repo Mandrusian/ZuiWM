@@ -9,6 +9,7 @@ description = "A light, modern, minimalist X11 window manager"
 anyhow = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 fontdue = "0.9.5"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 resvg = { version = "0.50.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tiny-skia = "0.12.0"

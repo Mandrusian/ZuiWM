@@ -30,6 +30,22 @@ impl Canvas {
         Canvas { pixmap }
     }
 
+    /// Starts from packed RGB pixels, veiled with `tint` at `alpha` out of 255.
+    pub fn tinted(w: u32, h: u32, rgb: &[u8], tint: Color, alpha: u8) -> Canvas {
+        let mut c = Canvas::new(w, h);
+        let (w, h) = c.size();
+        for (i, p) in rgb.chunks_exact(3).take((w * h) as usize).enumerate() {
+            let (x, y) = ((i as u32 % w) as i32, (i as u32 / w) as i32);
+            c.blend(x, y, Color(p[0], p[1], p[2]), 255);
+            c.blend(x, y, tint, alpha);
+        }
+        c
+    }
+
+    pub fn circle(&mut self, (x, y): (i32, i32), r: u32, color: Color) {
+        self.fill_round(Rect { x: x - r as i32, y: y - r as i32, w: 2 * r, h: 2 * r }, r as f32, color);
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.pixmap.width(), self.pixmap.height())
     }
@@ -136,12 +152,16 @@ impl Canvas {
 
     /// Copies to a 24-bit drawable, in bands small enough for any server.
     pub fn present<C: Connection>(&self, conn: &C, drawable: Drawable, gc: Gcontext) -> Result<(), x11rb::errors::ReplyError> {
+        self.present_at(conn, drawable, gc, (0, 0))
+    }
+
+    pub fn present_at<C: Connection>(&self, conn: &C, drawable: Drawable, gc: Gcontext, (x, y): (i16, i16)) -> Result<(), x11rb::errors::ReplyError> {
         let (w, _) = self.size();
         let rows = (65_536 / (w as usize * 4)).max(1);
         for (n, band) in self.pixmap.data().chunks(rows * w as usize * 4).enumerate() {
             let bgrx: Vec<u8> = band.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 0]).collect();
             let height = (bgrx.len() / (w as usize * 4)) as u16;
-            conn.put_image(ImageFormat::Z_PIXMAP, drawable, gc, w as u16, height, 0, (n * rows) as i16, 0, 24, &bgrx)?;
+            conn.put_image(ImageFormat::Z_PIXMAP, drawable, gc, w as u16, height, x, y.saturating_add((n * rows) as i16), 0, 24, &bgrx)?;
         }
         Ok(())
     }

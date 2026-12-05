@@ -1,6 +1,6 @@
 //! Window bookkeeping, free of X so it can be tested alone.
 pub type WinId = u32;
-pub const PANEL_H: u32 = 40;
+pub const PANEL_H: u32 = 44;
 const TITLE_MAX: usize = 256;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -267,6 +267,11 @@ impl Model {
         let work = self.work_area(r);
         let same = |o: &&Rect| o.x == work.x && o.y == work.y;
         self.outputs.iter().find(same).copied().unwrap_or(work)
+    }
+
+    /// The part of its monitor that `id` may use.
+    pub fn area_of(&self, id: WinId) -> Rect {
+        self.work_area(self.get(id).map(|c| c.rect).unwrap_or_default())
     }
 
     /// Usable area of the output holding the centre of `r`.

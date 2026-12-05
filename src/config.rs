@@ -18,12 +18,15 @@ pub struct Config {
     pub workspaces: u8,
     pub font: Option<PathBuf>,
     pub terminal: String,
+    /// A picture path, or "none" for a flat colour.
+    pub wallpaper: Option<PathBuf>,
+    pub clock: bool,
     pub keys: BTreeMap<String, String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { theme: Theme::Dark, workspaces: 4, font: None, terminal: "xterm".into(), keys: BTreeMap::new() }
+        Self { theme: Theme::Dark, workspaces: 4, font: None, terminal: "xterm".into(), wallpaper: None, clock: true, keys: BTreeMap::new() }
     }
 }
 
