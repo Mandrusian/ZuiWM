@@ -1,10 +1,10 @@
 # ZuiWM
 
-Zui is water in Hokkien. ZuiWM is a light window manager for X11 (Xorg or XLibre), i made it because i hate how old and light WMs look, with all their dated textures, when minimalist is supposed to be the less textured one, so this is a modern looking one that stays light, think a modern IceWM.
+Zui is water in Hokkien. ZuiWM is a light window manager for X11 (Xorg or XLibre), it is like a modern version of old light wms.
 
-One program does window borders, the panel with workspaces and a clock, the app menu, the tray and notifications, no GTK, no Qt, written in Rust.
+One program does window borders, the panel with workspaces and a clock, the app menu, the tray and notifs, it is written in Rust.
 
-It uses about 25MB of RAM together with the X server, that was measured in a virtual X server (Xvfb, 1280x720), real graphics drivers will use more, and i haven't measured it on real hardware yet.
+It uses about 25MB of RAM together with the X server (measured in a virtual X server (Xvfb, 1280x720)), real graphics drivers will use more, and i haven't measured it on real hardware yet.
 
 ## Install
 
@@ -65,4 +65,4 @@ It's 0.2.0, so: Super+1..9 doesn't work on AZERTY keyboards, only left click foc
 
 ## License
 
-GPL-3.0-or-later. The default wallpaper is a photo by Rudra Gupta on Unsplash, under the Unsplash License.
+GPL-3.0. The default wallpaper is a photo by Rudra Gupta on Unsplash, under the Unsplash License.
