@@ -40,6 +40,7 @@ impl Wm {
         for id in focused.map(|f| self.model.family(f)).unwrap_or_default() {
             if let Some(&frame) = self.frames.get(&id) {
                 self.raise(frame)?;
+                self.place_grip(id)?;
             }
         }
         if !full {

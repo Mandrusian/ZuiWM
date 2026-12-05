@@ -24,6 +24,8 @@ sudo make install
 
 Then from a TTY just run `startzui`, display managers also list it, the log is in `~/.local/state/zuiwm/session.log`.
 
+Drag any edge or corner of a window to resize it.
+
 ## Shortcuts
 
 | Keys | Action | Config name |
@@ -45,6 +47,7 @@ Then from a TTY just run `startzui`, display managers also list it, the log is i
 ```toml
 theme = "dark"        # or "light"
 workspaces = 4        # 1 to 9
+wallpaper = "/path/to/picture.jpg"  # or "none", leave it out for the default
 terminal = "xterm"
 font = "/usr/share/fonts/truetype/inter/Inter-Regular.ttf"
 
@@ -54,7 +57,7 @@ close = "Alt+F4"
 
 ## Bugs i know about
 
-It's 0.1.0, so: Super+1..9 doesn't work on AZERTY keyboards, only left click focuses a window, maximizing then fullscreening can restore the wrong size, and `notify-send --wait` can hang. A settings app (wifi, bluetooth and the rest) isn't made yet.
+It's 0.2.0, so: Super+1..9 doesn't work on AZERTY keyboards, only left click focuses a window, maximizing then fullscreening can restore the wrong size, and `notify-send --wait` can hang. A settings app (wifi, bluetooth and the rest) isn't made yet.
 
 ## Developing
 
@@ -62,4 +65,4 @@ It's 0.1.0, so: Super+1..9 doesn't work on AZERTY keyboards, only left click foc
 
 ## License
 
-GPL-3.0-or-later.
+GPL-3.0-or-later. The default wallpaper is a photo by Rudra Gupta on Unsplash, under the Unsplash License.

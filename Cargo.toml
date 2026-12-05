@@ -1,6 +1,6 @@
 [package]
 name = "zuiwm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "A light, modern, minimalist X11 window manager"
@@ -9,6 +9,7 @@ description = "A light, modern, minimalist X11 window manager"
 anyhow = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 fontdue = "0.9.5"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 resvg = { version = "0.50.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 tiny-skia = "0.12.0"

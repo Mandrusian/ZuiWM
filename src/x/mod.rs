@@ -1,6 +1,8 @@
 //! The window manager proper: turns X events into model changes and back.
 pub mod frame;
 mod bus;
+mod desktop;
+mod grip;
 mod input;
 pub mod props;
 mod focus;
@@ -50,6 +52,8 @@ pub struct Wm {
     model: Model,
     mapped: HashSet<WinId>,
     frames: HashMap<WinId, Window>,
+    grips: HashMap<WinId, Window>,
+    cursors: HashMap<u8, Cursor>,
     drag: Option<frame::Drag>,
     palette: Palette,
     font: Option<fontdue::Font>,
@@ -94,11 +98,8 @@ impl Wm {
         let font = text::find_font(&config.font).map_err(|e| eprintln!("zuiwm: {e}")).ok();
         let palette = Palette::for_theme(config.theme);
         let (bus_tx, bus_rx) = bus::channel(check, atoms._ZUI_WAKE);
-        let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false, panel: NONE, menu: None, tray: Vec::new(), tray_menu: None, bus: None, bus_tx, bus_rx, notes: Default::default(), popups: Vec::new(), timers: HashSet::new(), shown_focus: None };
-        let d = wm.palette.desktop;
-        let pixel = u32::from(d.0) << 16 | u32::from(d.1) << 8 | u32::from(d.2);
-        wm.conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().background_pixel(pixel))?;
-        wm.conn.clear_area(false, root, 0, 0, 0, 0)?;
+        let mut wm = Wm { conn, root, atoms, check, model, mapped: HashSet::new(), frames: HashMap::new(), grips: HashMap::new(), cursors: HashMap::new(), drag: None, palette, font, gc, config, keys: HashMap::new(), super_code: 0, super_tap: false, quit: false, panel: NONE, menu: None, tray: Vec::new(), tray_menu: None, bus: None, bus_tx, bus_rx, notes: Default::default(), popups: Vec::new(), timers: HashSet::new(), shown_focus: None };
+        wm.paint_wallpaper()?;
         wm.set_cursor()?;
         wm.panel = wm.create_popup(wm.panel_rect(), EventMask::BUTTON_PRESS)?;
         wm.conn.map_window(wm.panel)?;
@@ -185,6 +186,7 @@ impl Wm {
             Event::MappingNotify(_) => self.grab_keys(),
             Event::RandrScreenChangeNotify(_) => {
                 self.model.set_outputs(randr::outputs(&self.conn, self.root));
+                self.paint_wallpaper()?;
                 self.apply()
             }
             Event::ButtonRelease(_) => {
@@ -419,9 +421,11 @@ impl Wm {
                 self.place(id)?;
                 if self.mapped.insert(id) {
                     self.conn.map_window(frame)?;
+                    self.show_grip(id, true)?;
                 }
             } else if self.mapped.remove(&id) {
                 self.conn.unmap_window(frame)?;
+                self.show_grip(id, false)?;
             }
             self.set32(id, self.atoms.WM_STATE, self.atoms.WM_STATE, &[if show { 1 } else { 3 }, NONE])?;
             self.set32(id, self.atoms._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[ws.into()])?;

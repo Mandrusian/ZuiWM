@@ -1,6 +1,7 @@
 //! The decoration window around each client, and dragging it about.
 use super::{Res, Wm};
 use crate::model::{Rect, WinId};
+use crate::resize;
 use crate::ui::{theme::Color, Canvas};
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
@@ -14,9 +15,9 @@ const RADIUS: u32 = 8;
 #[derive(Clone, Copy)]
 pub struct Drag {
     pub win: WinId,
-    resize: bool,
-    pointer: (i16, i16),
-    start: Rect,
+    pub edges: u8,
+    pub pointer: (i16, i16),
+    pub start: Rect,
 }
 
 impl Wm {
@@ -30,6 +31,7 @@ impl Wm {
         self.conn.reparent_window(win, frame, 0, TITLE_H as i16)?;
         self.conn.map_window(win)?;
         self.frames.insert(win, frame);
+        self.create_grip(win)?;
         // Click to focus, and Super+drag to move (left) or resize (right).
         self.conn.grab_button(false, win, EventMask::BUTTON_PRESS, GrabMode::SYNC, GrabMode::ASYNC, NONE, NONE, ButtonIndex::M1, ModMask::ANY)?;
         let drag = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::BUTTON_MOTION;
@@ -56,6 +58,9 @@ impl Wm {
             self.conn.change_save_set(SetMode::DELETE, win)?;
         }
         self.conn.destroy_window(frame)?;
+        if let Some(grip) = self.grips.remove(&win) {
+            self.conn.destroy_window(grip)?;
+        }
         Ok(())
     }
 
@@ -77,6 +82,7 @@ impl Wm {
         };
         self.conn.send_event(false, win, EventMask::STRUCTURE_NOTIFY, notify)?;
         self.round_corners(frame, r, c.decorated && !c.fullscreen && !c.maximized)?;
+        self.place_grip(win)?;
         self.draw(win)
     }
 
@@ -121,6 +127,9 @@ impl Wm {
     }
 
     pub(super) fn button_press(&mut self, e: ButtonPressEvent) -> Res {
+        if let Some(win) = self.client_of_grip(e.event) {
+            return self.grip_press(win, e);
+        }
         let super_held = u16::from(e.state) & u16::from(ModMask::M4) != 0;
         if self.model.get(e.event).is_some() {
             // The synchronous click-to-focus grab on a client.
@@ -138,33 +147,30 @@ impl Wm {
         let Some((start, decorated)) = self.model.get(win).map(|c| (c.rect, c.decorated)) else { return Ok(()) };
         let pointer = (e.root_x, e.root_y);
         if super_held {
-            self.drag = Some(Drag { win, resize: e.detail == 3, pointer, start });
+            self.drag = Some(Drag { win, edges: if e.detail == 3 { resize::RIGHT | resize::BOTTOM } else { 0 }, pointer, start });
         } else if e.detail == 1 && decorated && e.event_y >= 0 && (e.event_y as u32) < TITLE_H {
             let from_right = start.w.saturating_sub(e.event_x.max(0) as u32);
             match from_right.saturating_sub(1) / BUTTON {
                 0 => self.close(win)?,
                 1 => self.maximize(win),
                 2 => self.model.minimize(win),
-                _ => self.drag = Some(Drag { win, resize: false, pointer, start }),
+                _ => self.drag = Some(Drag { win, edges: 0, pointer, start }),
             }
         }
         self.apply()
     }
 
     pub(super) fn motion(&mut self, e: MotionNotifyEvent) -> Res {
-        let Some(d) = self.drag else { return Ok(()) };
+        let Some(d) = self.drag else { return self.grip_hover(e) };
         let (dx, dy) = (i32::from(e.root_x) - i32::from(d.pointer.0), i32::from(e.root_y) - i32::from(d.pointer.1));
         if dx == 0 && dy == 0 {
             return Ok(());
         }
         let mut r = d.start;
-        if d.resize {
+        if d.edges != 0 {
             let Some(c) = self.model.get(d.win) else { return Ok(()) };
             let top = if c.decorated { TITLE_H } else { 0 };
-            let w = (r.w as i32 + dx).max(120) as u32;
-            let h = ((r.h as i32 + dy).max(top as i32 + 40) as u32).saturating_sub(top);
-            let (w, h) = c.hints.constrain(w, h);
-            (r.w, r.h) = (w, h + top);
+            r = resize::resized(r, d.edges, (dx, dy), top, &c.hints, self.model.area_of(d.win));
         } else {
             r.x += dx;
             r.y += dy;

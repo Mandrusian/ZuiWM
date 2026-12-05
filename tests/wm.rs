@@ -240,7 +240,10 @@ fn broken_config_shows_popup() {
 
 #[test]
 fn desktop_has_a_themed_background() {
-    let s = Session::start();
+    let dir = std::env::temp_dir().join(format!("zui-flat-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("zuiwm")).unwrap();
+    std::fs::write(dir.join("zuiwm/config.toml"), "wallpaper = \"none\"").unwrap();
+    let s = Session::start_with(&dir);
     let img = s.conn.get_image(ImageFormat::Z_PIXMAP, s.root, 640, 300, 1, 1, !0).unwrap().reply().unwrap();
     assert_eq!(img.data[..3], [58, 46, 36], "BGR of the dark desktop colour");
 }
@@ -470,4 +473,19 @@ fn desktop_pointer_is_an_arrow_not_the_big_x() {
     settle();
     let c = s.conn.xfixes_get_cursor_image().unwrap().reply().unwrap();
     assert!(c.xhot <= 4 && c.yhot <= 4, "hot spot {},{}", c.xhot, c.yhot);
+}
+
+#[test]
+fn dragging_just_outside_the_right_edge_resizes() {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let s = Session::start();
+    let w = s.mapped();
+    wait(|| frame_of(&s, w) != s.root);
+    let f = geometry(&s, frame_of(&s, w));
+    let (x, y) = (f.0 + f.2 as i16 + 3, f.1 + 100);
+    for (kind, detail, x, y) in [(MOTION_NOTIFY_EVENT, 0, x, y), (BUTTON_PRESS_EVENT, 1, 0, 0), (MOTION_NOTIFY_EVENT, 0, x + 80, y), (BUTTON_RELEASE_EVENT, 1, 0, 0)] {
+        s.conn.xtest_fake_input(kind, detail, 0, s.root, x, y, 0).unwrap();
+    }
+    s.conn.flush().unwrap();
+    wait(|| geometry(&s, w).2 == f.2 + 80);
 }

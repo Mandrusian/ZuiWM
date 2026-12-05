@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod config;
+pub mod resize;
+pub mod wallpaper;
 pub mod model;
 pub mod apps;
 pub mod supervisor;

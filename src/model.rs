@@ -269,6 +269,11 @@ impl Model {
         self.outputs.iter().find(same).copied().unwrap_or(work)
     }
 
+    /// The part of its monitor that `id` may use.
+    pub fn area_of(&self, id: WinId) -> Rect {
+        self.work_area(self.get(id).map(|c| c.rect).unwrap_or_default())
+    }
+
     /// Usable area of the output holding the centre of `r`.
     fn work_area(&self, r: Rect) -> Rect {
         let cx = r.x.saturating_add((r.w / 2).min(i32::MAX as u32) as i32);
