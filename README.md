@@ -11,7 +11,7 @@ It uses about 25MB of RAM together with the X server (measured in a virtual X se
 On Kedi Linux:
 
 ```sh
-sudo pisi add-repo kedi-testing https://kedi.repo.mandrusia.tech/pisi-index.xml.xz
+sudo pisi add-repo kedi-testing https://kedi.repo.mandrusia.com/pisi-index.xml.xz
 sudo pisi install zuiwm
 ```
 
